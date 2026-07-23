@@ -97,6 +97,35 @@ def test_missing_op_env_is_a_noop(tmp_path):
     assert os.environ.get("OP_SERVICE_ACCOUNT_TOKEN") is None
 
 
+def test_runtime_mcp_env_loads_only_token_from_owner_only_file(tmp_path, monkeypatch):
+    runtime_env = tmp_path / "mcp-server.env"
+    runtime_env.write_text(
+        "MCP_SERVER_TOKEN=runtime-token\nHTTPS_PROXY=http://should-not-load\n",
+        encoding="utf-8",
+    )
+    runtime_env.chmod(0o600)
+    monkeypatch.setenv("HERMES_MCP_RUNTIME_ENV", str(runtime_env))
+    monkeypatch.delenv("MCP_SERVER_TOKEN", raising=False)
+    monkeypatch.delenv("HTTPS_PROXY", raising=False)
+
+    env_loader._apply_runtime_mcp_token()
+
+    assert os.environ["MCP_SERVER_TOKEN"] == "runtime-token"
+    assert "HTTPS_PROXY" not in os.environ
+
+
+def test_runtime_mcp_env_rejects_group_readable_file(tmp_path, monkeypatch):
+    runtime_env = tmp_path / "mcp-server.env"
+    runtime_env.write_text("MCP_SERVER_TOKEN=unsafe-token\n", encoding="utf-8")
+    runtime_env.chmod(0o640)
+    monkeypatch.setenv("HERMES_MCP_RUNTIME_ENV", str(runtime_env))
+    monkeypatch.delenv("MCP_SERVER_TOKEN", raising=False)
+
+    env_loader._apply_runtime_mcp_token()
+
+    assert "MCP_SERVER_TOKEN" not in os.environ
+
+
 # ---------------------------------------------------------------------------
 # Patch 2 — credential_pool prefers resolved value over raw op:// ref
 # ---------------------------------------------------------------------------

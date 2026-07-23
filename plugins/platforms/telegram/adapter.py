@@ -197,6 +197,7 @@ from pathlib import Path as _Path
 sys.path.insert(0, str(_Path(__file__).resolve().parents[3]))
 
 from gateway.config import Platform, PlatformConfig
+from gateway.media_lifecycle import record_media_delivery, record_send_result
 from gateway.platforms.base import (
     BasePlatformAdapter,
     MessageEvent,
@@ -5808,7 +5809,13 @@ class TelegramAdapter(BasePlatformAdapter):
                         reply_to=reply_to,
                         metadata=metadata,
                     )
-            return SendResult(success=True, message_id=str(msg.message_id))
+            return record_send_result(
+                SendResult(success=True, message_id=str(msg.message_id)),
+                platform="telegram",
+                chat_id=chat_id,
+                file_path=audio_path,
+                media_kind="voice" if ext in {".ogg", ".opus"} else "audio",
+            )
         except Exception as e:
             logger.error(
                 "[%s] Failed to send Telegram voice/audio, falling back to base adapter: %s",
@@ -5922,7 +5929,7 @@ class TelegramAdapter(BasePlatformAdapter):
                         except Exception:
                             pass
 
-                await self._send_with_dm_topic_reply_anchor_retry(
+                sent_messages = await self._send_with_dm_topic_reply_anchor_retry(
                     self._bot.send_media_group,
                     {
                         "chat_id": normalize_telegram_chat_id(chat_id),
@@ -5936,6 +5943,20 @@ class TelegramAdapter(BasePlatformAdapter):
                     "media group",
                     reset_media=_reset_opened_files,
                 )
+                local_paths = [
+                    _unquote(image_url[7:])
+                    for image_url, _alt_text in chunk
+                    if image_url.startswith("file://")
+                ]
+                for index, local_path in enumerate(local_paths):
+                    message = sent_messages[index] if index < len(sent_messages or []) else None
+                    record_media_delivery(
+                        platform="telegram",
+                        chat_id=chat_id,
+                        message_id=str(message.message_id) if message is not None else None,
+                        file_path=local_path,
+                        media_kind="image",
+                    )
             except Exception as e:
                 logger.warning(
                     "[%s] send_media_group failed (chunk %d/%d), falling back to per-image: %s",
@@ -5995,7 +6016,13 @@ class TelegramAdapter(BasePlatformAdapter):
                     "photo",
                     reset_media=lambda: image_file.seek(0),
                 )
-            return SendResult(success=True, message_id=str(msg.message_id))
+            return record_send_result(
+                SendResult(success=True, message_id=str(msg.message_id)),
+                platform="telegram",
+                chat_id=chat_id,
+                file_path=image_path,
+                media_kind="image",
+            )
         except Exception as e:
             error_str = str(e)
             # Dimension-related errors are the expected case for valid image
@@ -6092,7 +6119,13 @@ class TelegramAdapter(BasePlatformAdapter):
                     "document",
                     reset_media=lambda: f.seek(0),
                 )
-            return SendResult(success=True, message_id=str(msg.message_id))
+            return record_send_result(
+                SendResult(success=True, message_id=str(msg.message_id)),
+                platform="telegram",
+                chat_id=chat_id,
+                file_path=file_path,
+                media_kind="document",
+            )
         except Exception as e:
             logger.warning(
                 "[%s] Failed to send document: %s",
@@ -6142,7 +6175,13 @@ class TelegramAdapter(BasePlatformAdapter):
                     "video",
                     reset_media=lambda: f.seek(0),
                 )
-            return SendResult(success=True, message_id=str(msg.message_id))
+            return record_send_result(
+                SendResult(success=True, message_id=str(msg.message_id)),
+                platform="telegram",
+                chat_id=chat_id,
+                file_path=video_path,
+                media_kind="video",
+            )
         except Exception as e:
             logger.warning(
                 "[%s] Failed to send video: %s",

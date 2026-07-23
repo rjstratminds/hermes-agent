@@ -590,6 +590,86 @@ def test_complete_retry_with_corrected_created_cards_succeeds(worker_env):
     assert ok.get("ok") is True
 
 
+def test_complete_dd_contract_rejects_research_only_handoff(monkeypatch, tmp_path):
+    """A worker cannot mark a gated DD card done with analysis metadata only."""
+    from pathlib import Path as _Path
+    from hermes_cli import kanban_db as kb
+    from tools import kanban_tools as kt
+
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setenv("HERMES_PROFILE", "test-worker")
+    monkeypatch.setattr(_Path, "home", lambda: tmp_path)
+    kb._INITIALIZED_PATHS.clear()
+    kb.init_db()
+    conn = kb.connect()
+    try:
+        tid = kb.create_task(
+            conn,
+            title="gated DD",
+            assignee="test-worker",
+            body="Do not complete unless metadata.dd_final_gate.ok === true.",
+        )
+        kb.claim_task(conn, tid)
+    finally:
+        conn.close()
+    monkeypatch.setenv("HERMES_KANBAN_TASK", tid)
+
+    out = json.loads(kt._handle_complete({
+        "summary": "Finished an independent bear-case analysis.",
+        "metadata": {"findings": ["research only"]},
+    }))
+    assert "DD completion contract missing" in out["error"]
+    assert "metadata.notion_url" in out["error"]
+    assert "metadata.dd_final_gate.ok=true" in out["error"]
+
+    conn = kb.connect()
+    try:
+        assert kb.get_task(conn, tid).status == "running"
+    finally:
+        conn.close()
+
+
+def test_complete_dd_contract_accepts_passing_gate(monkeypatch, tmp_path):
+    """A gated DD card completes when all declared handoff evidence exists."""
+    from pathlib import Path as _Path
+    from hermes_cli import kanban_db as kb
+    from tools import kanban_tools as kt
+
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setenv("HERMES_PROFILE", "test-worker")
+    monkeypatch.setattr(_Path, "home", lambda: tmp_path)
+    kb._INITIALIZED_PATHS.clear()
+    kb.init_db()
+    conn = kb.connect()
+    try:
+        tid = kb.create_task(
+            conn,
+            title="gated DD",
+            assignee="test-worker",
+            body="Terminal condition: metadata.dd_final_gate.ok === true.",
+        )
+        kb.claim_task(conn, tid)
+    finally:
+        conn.close()
+    monkeypatch.setenv("HERMES_KANBAN_TASK", tid)
+
+    out = json.loads(kt._handle_complete({
+        "summary": "Published and verified the full DD package.",
+        "metadata": {
+            "notion_url": "https://app.notion.com/p/example",
+            "page_id": "page-123",
+            "source_log_path": "/workspace/sources_reviewed.jsonl",
+            "fallback_music_reason": "Artlist library unavailable",
+            "dd_final_gate": {"ok": True},
+        },
+    }))
+    assert out.get("ok") is True
+
+
 def test_complete_goal_mode_rejected_by_judge(monkeypatch, tmp_path):
     """Goal-mode tasks must pass the auxiliary judge before completion.
     Regression for #38367: workers bypassing the judge via early kanban_complete."""

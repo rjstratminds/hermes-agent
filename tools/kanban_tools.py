@@ -501,6 +501,55 @@ def _handle_list(args: dict, **kw) -> str:
         return tool_error(f"kanban_list: {e}")
 
 
+def _task_completion_contract_error(task, metadata: Optional[dict]) -> Optional[str]:
+    """Validate deterministic completion contracts declared in a task body.
+
+    Workers are not trusted to self-enforce prose terminal conditions.  A DD
+    card opts into this contract by explicitly naming ``dd_final_gate.ok`` in
+    its body.  Keeping the opt-in in the task avoids changing legacy research
+    cards that load the DD skill but do not request a published deliverable.
+    """
+    body = str(getattr(task, "body", "") or "")
+    if "dd_final_gate.ok" not in body:
+        return None
+
+    if not isinstance(metadata, dict):
+        return "DD completion contract requires metadata"
+
+    missing: list[str] = []
+    for key in ("notion_url", "page_id", "source_log_path"):
+        value = metadata.get(key)
+        if not isinstance(value, str) or not value.strip():
+            missing.append(f"metadata.{key}")
+
+    notion_url = metadata.get("notion_url")
+    if (
+        isinstance(notion_url, str)
+        and notion_url.strip()
+        and not notion_url.strip().startswith(("https://notion.so/", "https://www.notion.so/", "https://app.notion.com/", "https://stratminds.notion.site/"))
+    ):
+        missing.append("metadata.notion_url(valid Notion URL)")
+
+    artlist_path = metadata.get("artlist_json_path")
+    fallback_reason = metadata.get("fallback_music_reason")
+    if not (
+        isinstance(artlist_path, str) and artlist_path.strip()
+    ) and not (
+        isinstance(fallback_reason, str) and fallback_reason.strip()
+    ):
+        missing.append(
+            "metadata.artlist_json_path or metadata.fallback_music_reason"
+        )
+
+    final_gate = metadata.get("dd_final_gate")
+    if not isinstance(final_gate, dict) or final_gate.get("ok") is not True:
+        missing.append("metadata.dd_final_gate.ok=true")
+
+    if missing:
+        return "DD completion contract missing: " + ", ".join(missing)
+    return None
+
+
 def _handle_complete(args: dict, **kw) -> str:
     """Mark the current task done with a structured handoff."""
     tid = _default_task_id(args.get("task_id"))
@@ -598,6 +647,14 @@ def _handle_complete(args: dict, **kw) -> str:
             # Only enforce when a judge is actually reachable — see
             # _goal_judge_available for why an unavailable judge fails open.
             task = kb.get_task(conn, tid)
+            contract_error = _task_completion_contract_error(task, metadata)
+            if contract_error:
+                return tool_error(
+                    f"kanban_complete blocked: {contract_error}. "
+                    "Your task is still in-flight (no state change). Complete "
+                    "the missing deliverables and retry, or call kanban_block "
+                    "with the concrete blocker."
+                )
             if task and task.goal_mode and _goal_judge_available():
                 verdict = "done"
                 reason = ""

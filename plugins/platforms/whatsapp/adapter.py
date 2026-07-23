@@ -262,6 +262,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
 from gateway.config import Platform, PlatformConfig
+from gateway.media_lifecycle import record_send_result
 from gateway.platforms.whatsapp_common import WhatsAppBehaviorMixin
 from gateway.whatsapp_identity import to_whatsapp_jid
 from gateway.platforms.base import (
@@ -1142,7 +1143,14 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
         **kwargs,
     ) -> SendResult:
         """Send a local image file natively via bridge."""
-        return await self._send_media_to_bridge(chat_id, image_path, "image", caption)
+        result = await self._send_media_to_bridge(chat_id, image_path, "image", caption)
+        return record_send_result(
+            result,
+            platform="whatsapp",
+            chat_id=chat_id,
+            file_path=image_path,
+            media_kind="image",
+        )
 
     async def send_video(
         self,
@@ -1153,7 +1161,14 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
         **kwargs,
     ) -> SendResult:
         """Send a video natively via bridge — plays inline in WhatsApp."""
-        return await self._send_media_to_bridge(chat_id, video_path, "video", caption)
+        result = await self._send_media_to_bridge(chat_id, video_path, "video", caption)
+        return record_send_result(
+            result,
+            platform="whatsapp",
+            chat_id=chat_id,
+            file_path=video_path,
+            media_kind="video",
+        )
 
     async def send_voice(
         self,
@@ -1164,7 +1179,14 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
         **kwargs,
     ) -> SendResult:
         """Send an audio file as a WhatsApp voice message via bridge."""
-        return await self._send_media_to_bridge(chat_id, audio_path, "audio", caption)
+        result = await self._send_media_to_bridge(chat_id, audio_path, "audio", caption)
+        return record_send_result(
+            result,
+            platform="whatsapp",
+            chat_id=chat_id,
+            file_path=audio_path,
+            media_kind="audio",
+        )
 
     async def send_document(
         self,
@@ -1176,9 +1198,16 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
         **kwargs,
     ) -> SendResult:
         """Send a document/file as a downloadable attachment via bridge."""
-        return await self._send_media_to_bridge(
+        result = await self._send_media_to_bridge(
             chat_id, file_path, "document", caption,
             file_name or os.path.basename(file_path),
+        )
+        return record_send_result(
+            result,
+            platform="whatsapp",
+            chat_id=chat_id,
+            file_path=file_path,
+            media_kind="document",
         )
 
     async def send_typing(self, chat_id: str, metadata=None) -> None:

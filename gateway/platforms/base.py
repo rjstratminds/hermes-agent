@@ -8,6 +8,7 @@ and implement the required methods.
 import asyncio
 import inspect
 import ipaddress
+import json
 import logging
 import os
 import random
@@ -1238,6 +1239,55 @@ def _path_is_within(path: Path, root: Path) -> bool:
         return False
 
 
+def _translate_container_media_path(candidate: str) -> str:
+    """Map an agent-visible Docker path back to its host volume path.
+
+    File-producing tools run inside the configured terminal container, while
+    platform adapters upload from the host gateway process.  A response such
+    as ``MEDIA:/output/report.pdf`` therefore needs the inverse of a configured
+    ``/host/export:/output`` mount before existence and safety checks run.
+
+    Only explicit operator-configured Docker volumes are considered.  The
+    translated path still goes through the normal resolve/denylist/allowlist
+    validation below, so this does not broaden the media security boundary.
+    """
+    if os.getenv("TERMINAL_ENV", "").strip().lower() != "docker":
+        return candidate
+
+    raw_volumes = os.getenv("TERMINAL_DOCKER_VOLUMES", "").strip()
+    if not raw_volumes:
+        return candidate
+    try:
+        volumes = json.loads(raw_volumes)
+    except (TypeError, ValueError):
+        return candidate
+    if not isinstance(volumes, list):
+        return candidate
+
+    candidate_path = Path(candidate)
+    matches = []
+    for spec in volumes:
+        if not isinstance(spec, str):
+            continue
+        # Linux host paths do not contain ``:``.  Split at most twice so the
+        # conventional optional mode suffix (":ro", ":rw", etc.) is ignored.
+        parts = spec.split(":", 2)
+        if len(parts) < 2 or not parts[0] or not parts[1].startswith("/"):
+            continue
+        host_root = Path(os.path.expanduser(parts[0]))
+        container_root = Path(parts[1])
+        try:
+            relative = candidate_path.relative_to(container_root)
+        except ValueError:
+            continue
+        matches.append((len(container_root.parts), host_root / relative))
+
+    if not matches:
+        return candidate
+    # Nested mounts are legal; the most-specific container mount wins.
+    return str(max(matches, key=lambda item: item[0])[1])
+
+
 def validate_media_delivery_path(path: str) -> Optional[str]:
     """Return a safe absolute file path for native media delivery, else None.
 
@@ -1267,6 +1317,10 @@ def validate_media_delivery_path(path: str) -> Optional[str]:
     candidate = candidate.lstrip("`\"'").rstrip("`\"',.;:)}]")
     if not candidate:
         return None
+
+    # The model sees container paths, but Telegram/WhatsApp upload from the
+    # host.  Resolve explicit volume mirrors before checking existence.
+    candidate = _translate_container_media_path(candidate)
 
     try:
         expanded = Path(os.path.expanduser(candidate))

@@ -1,4 +1,6 @@
 import asyncio
+import threading
+import time
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -9,6 +11,25 @@ from gateway.platforms.base import MessageEvent
 from gateway.restart import GATEWAY_SERVICE_RESTART_EXIT_CODE
 from gateway.session import build_session_key
 from tests.gateway.restart_test_helpers import make_restart_runner, make_restart_source
+
+
+@pytest.mark.asyncio
+async def test_mcp_shutdown_is_bounded(monkeypatch):
+    release = threading.Event()
+    started = threading.Event()
+
+    def blocked_shutdown():
+        started.set()
+        release.wait(timeout=5)
+
+    monkeypatch.setattr("tools.mcp_tool.shutdown_mcp_servers", blocked_shutdown)
+    began = time.monotonic()
+    try:
+        await gateway_run._shutdown_mcp_servers_bounded(timeout=0.05)
+        assert started.is_set()
+        assert time.monotonic() - began < 0.5
+    finally:
+        release.set()
 
 
 @pytest.mark.asyncio
@@ -134,6 +155,26 @@ async def test_gateway_stop_interrupts_after_drain_timeout():
 
     running_agent.interrupt.assert_called_once_with("Gateway shutting down")
     disconnect_mock.assert_awaited_once()
+    assert runner._shutdown_event.is_set() is True
+
+
+@pytest.mark.asyncio
+async def test_gateway_stop_bounds_shutdown_notification():
+    runner, adapter = make_restart_runner()
+    adapter.disconnect = AsyncMock()
+    runner._shutdown_notification_timeout = 0.01
+
+    async def block_notification():
+        await asyncio.Event().wait()
+
+    runner._notify_active_sessions_of_shutdown = block_notification
+    with (
+        patch("gateway.status.remove_pid_file"),
+        patch("gateway.status.write_runtime_status"),
+    ):
+        await runner.stop()
+
+    adapter.disconnect.assert_awaited_once()
     assert runner._shutdown_event.is_set() is True
 
 

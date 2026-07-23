@@ -6,7 +6,7 @@ import os
 import sys
 from pathlib import Path
 
-from dotenv import load_dotenv
+from dotenv import dotenv_values, load_dotenv
 from utils import atomic_replace, fast_safe_load
 
 
@@ -266,8 +266,33 @@ def load_hermes_dotenv(
 
     _apply_external_secret_sources(home_path)
     _apply_managed_env()
+    _apply_runtime_mcp_token()
 
     return loaded
+
+
+def _apply_runtime_mcp_token() -> None:
+    """Load the machine-global host-tools token from its protected tmpfs file.
+
+    The source env also contains proxy settings intended for specific services.
+    Import only MCP_SERVER_TOKEN so standalone CLI workers authenticate to the
+    local host-tools MCP without changing their network egress.
+    """
+    path = Path(
+        os.getenv(
+            "HERMES_MCP_RUNTIME_ENV",
+            f"/run/user/{os.getuid()}/hermes/mcp-server.env",
+        )
+    )
+    try:
+        stat = path.stat()
+        if stat.st_uid != os.getuid() or stat.st_mode & 0o077:
+            return
+        value = dotenv_values(path).get("MCP_SERVER_TOKEN")
+        if isinstance(value, str) and value.strip():
+            os.environ["MCP_SERVER_TOKEN"] = value.strip()
+    except (OSError, UnicodeError, ValueError):
+        return
 
 
 def _apply_managed_env() -> None:

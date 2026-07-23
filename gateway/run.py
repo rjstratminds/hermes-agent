@@ -2749,6 +2749,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
     _busy_input_mode: str = "interrupt"
     _busy_text_mode: str = "interrupt"
     _restart_drain_timeout: float = DEFAULT_GATEWAY_RESTART_DRAIN_TIMEOUT
+    _shutdown_notification_timeout: float = 5.0
     _exit_code: Optional[int] = None
     _draining: bool = False
     _external_drain_active: bool = False
@@ -7937,7 +7938,20 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
             # Notify all chats with active agents BEFORE draining.
             # Adapters are still connected here, so messages can be sent.
-            await self._notify_active_sessions_of_shutdown()
+            try:
+                await asyncio.wait_for(
+                    self._notify_active_sessions_of_shutdown(),
+                    timeout=self._shutdown_notification_timeout,
+                )
+            except asyncio.TimeoutError:
+                logger.warning(
+                    "Shutdown notification timed out after %.1fs; proceeding with agent drain",
+                    self._shutdown_notification_timeout,
+                )
+            except Exception as e:
+                logger.warning(
+                    "Shutdown notification failed; proceeding with agent drain: %s", e
+                )
             logger.info(
                 "Shutdown phase: notify_active_sessions done at +%.2fs",
                 _phase_elapsed(),
@@ -19813,7 +19827,7 @@ def _start_cron_ticker(stop_event: threading.Event, adapters=None, loop=None, in
 # ``future.result(timeout=60)`` (see cron/scheduler.py::_deliver_result), so a
 # single in-flight delivery unblocks within ~60s. The extra margin covers the
 # hop back through run_one_job's bookkeeping.
-_CRON_SHUTDOWN_DRAIN_TIMEOUT = 65.0
+_CRON_SHUTDOWN_DRAIN_TIMEOUT = 10.0
 
 # Upper bound for cooperatively draining the housekeeping ticker on shutdown.
 # Housekeeping periodically refreshes the channel directory via
@@ -19824,7 +19838,7 @@ _CRON_SHUTDOWN_DRAIN_TIMEOUT = 65.0
 # channel-directory refresh in flight at shutdown gets abandoned mid-resolve.
 # Unlike a dropped cron delivery this is not user-facing (it self-heals on the
 # next tick), but bounding it correctly keeps the drain honest.
-_HOUSEKEEPING_SHUTDOWN_DRAIN_TIMEOUT = 35.0
+_HOUSEKEEPING_SHUTDOWN_DRAIN_TIMEOUT = 5.0
 
 
 async def _await_thread_exit(
@@ -19848,6 +19862,21 @@ async def _await_thread_exit(
     while thread.is_alive() and asyncio.get_running_loop().time() < deadline:
         await asyncio.sleep(poll)
     return not thread.is_alive()
+
+
+async def _shutdown_mcp_servers_bounded(timeout: float = 5.0) -> None:
+    """Close MCP clients without letting a stuck transport block restart."""
+    try:
+        from tools.mcp_tool import shutdown_mcp_servers
+
+        await asyncio.wait_for(
+            asyncio.to_thread(shutdown_mcp_servers),
+            timeout=max(0.1, timeout),
+        )
+    except asyncio.TimeoutError:
+        logger.warning("MCP shutdown exceeded %.1fs; forcing shutdown forward", timeout)
+    except Exception as exc:
+        logger.debug("MCP shutdown failed during gateway teardown: %s", exc)
 
 
 async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = False, verbosity: Optional[int] = 0) -> bool:
@@ -20372,11 +20401,7 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
     _planned_stop_watcher_thread.join(timeout=2)
 
     # Close MCP server connections
-    try:
-        from tools.mcp_tool import shutdown_mcp_servers
-        shutdown_mcp_servers()
-    except Exception:
-        pass
+    await _shutdown_mcp_servers_bounded()
 
     if runner.exit_code is not None:
         raise SystemExit(runner.exit_code)
@@ -20448,7 +20473,7 @@ def main():
     # same os._exit backstop means EVERY exit path is wedge-proof, not just the
     # boolean-return ones.
     try:
-        success = asyncio.run(start_gateway(config))
+        success = _run_without_executor_join(start_gateway(config))
         exit_code = 0 if success else 1
     except SystemExit as e:
         # e.code may be None (→ 0), an int, or a str (→ 1, like CPython).
@@ -20459,6 +20484,24 @@ def main():
         else:
             exit_code = 1
     _exit_after_graceful_shutdown(exit_code)
+
+
+def _run_without_executor_join(awaitable):
+    """Run gateway teardown without asyncio.run() joining stuck workers.
+
+    ``asyncio.run`` calls ``shutdown_default_executor`` before returning. That
+    wait happens before our ``os._exit`` backstop and can therefore strand a
+    service restart when a tool worker is wedged. Closing a manually managed
+    loop shuts its executor down with ``wait=False``, allowing the already
+    graceful gateway teardown to reach the hard-exit backstop.
+    """
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    try:
+        return loop.run_until_complete(awaitable)
+    finally:
+        asyncio.set_event_loop(None)
+        loop.close()
 
 
 def _exit_after_graceful_shutdown(exit_code: int) -> None:

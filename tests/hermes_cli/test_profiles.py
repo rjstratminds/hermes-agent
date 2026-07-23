@@ -362,6 +362,7 @@ class TestCreateProfile:
         (default_home / "backups" / "backup.tar.gz").write_text("archive")
         (default_home / "state-snapshots" / "snap1").mkdir(parents=True)
         (default_home / "checkpoints" / "cp1").mkdir(parents=True)
+        (default_home / "out" / "published-report.pdf").mkdir(parents=True)
         # Data that should still copy
         (default_home / "config.yaml").write_text("model: gpt-4")
         # Nested dirs with the same names must NOT be excluded (root-only)
@@ -372,7 +373,7 @@ class TestCreateProfile:
 
         for history in (
             "state.db", "state.db-wal", "state.db-shm",
-            "sessions", "backups", "state-snapshots", "checkpoints",
+            "sessions", "backups", "state-snapshots", "checkpoints", "out",
         ):
             assert not (profile_dir / history).exists(), history
         assert (profile_dir / "config.yaml").read_text() == "model: gpt-4"

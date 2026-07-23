@@ -1,3 +1,6 @@
+import asyncio
+import threading
+import time
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -14,6 +17,28 @@ class _ExitCalled(Exception):
 
 def _raise_exit(code: int) -> None:
     raise _ExitCalled(code)
+
+
+def test_gateway_runner_does_not_join_default_executor_workers():
+    release = threading.Event()
+    started = threading.Event()
+
+    def blocked_worker():
+        started.set()
+        release.wait(timeout=5)
+
+    async def gateway_lifetime():
+        asyncio.get_running_loop().run_in_executor(None, blocked_worker)
+        while not started.is_set():
+            await asyncio.sleep(0.01)
+        return True
+
+    began = time.monotonic()
+    try:
+        assert gateway_run._run_without_executor_join(gateway_lifetime()) is True
+        assert time.monotonic() - began < 1.0
+    finally:
+        release.set()
 
 
 def test_main_force_exits_zero_after_clean_shutdown(monkeypatch):

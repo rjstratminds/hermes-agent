@@ -71,6 +71,7 @@ except ImportError:
     httpx = None  # type: ignore[assignment]
 
 from gateway.config import Platform, PlatformConfig
+from gateway.media_lifecycle import record_send_result
 from gateway.platforms.base import (
     BasePlatformAdapter,
     MessageEvent,
@@ -1125,8 +1126,15 @@ class WhatsAppCloudAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
         **kwargs,
     ) -> SendResult:
         """Send a local image file via two-step upload + id."""
-        return await self._send_media_from_path_or_link(
+        result = await self._send_media_from_path_or_link(
             chat_id, image_path, "image", caption=caption, reply_to=reply_to
+        )
+        return record_send_result(
+            result,
+            platform="whatsapp",
+            chat_id=chat_id,
+            file_path=image_path,
+            media_kind="image",
         )
 
     async def send_video(
@@ -1138,8 +1146,15 @@ class WhatsAppCloudAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
         **kwargs,
     ) -> SendResult:
         """Send a video. Local path → upload; HTTPS URL → link mode."""
-        return await self._send_media_from_path_or_link(
+        result = await self._send_media_from_path_or_link(
             chat_id, video_path, "video", caption=caption, reply_to=reply_to
+        )
+        return record_send_result(
+            result,
+            platform="whatsapp",
+            chat_id=chat_id,
+            file_path=video_path,
+            media_kind="video",
         )
 
     async def send_voice(
@@ -1183,14 +1198,27 @@ class WhatsAppCloudAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
                         os.unlink(opus_path)
                     except OSError:
                         pass
-                return result
+                return record_send_result(
+                    result,
+                    platform="whatsapp",
+                    chat_id=chat_id,
+                    file_path=audio_path,
+                    media_kind="voice",
+                )
             # Will deliver as MP3 attachment, not voice bubble.
             # Warn-once is logged inside _convert_to_opus.
             mime_type = "audio/mpeg"
 
-        return await self._send_media_from_path_or_link(
+        result = await self._send_media_from_path_or_link(
             chat_id, source, "audio",
             caption=caption, reply_to=reply_to, mime_type=mime_type,
+        )
+        return record_send_result(
+            result,
+            platform="whatsapp",
+            chat_id=chat_id,
+            file_path=audio_path,
+            media_kind="audio",
         )
 
     async def send_document(
@@ -1203,11 +1231,18 @@ class WhatsAppCloudAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
         **kwargs,
     ) -> SendResult:
         """Send a document attachment with optional filename + caption."""
-        return await self._send_media_from_path_or_link(
+        result = await self._send_media_from_path_or_link(
             chat_id, file_path, "document",
             caption=caption,
             filename=file_name or os.path.basename(file_path),
             reply_to=reply_to,
+        )
+        return record_send_result(
+            result,
+            platform="whatsapp",
+            chat_id=chat_id,
+            file_path=file_path,
+            media_kind="document",
         )
 
     # ------------------------------------------------------------------ opus conversion

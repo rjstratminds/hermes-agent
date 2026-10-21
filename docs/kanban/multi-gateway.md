@@ -37,3 +37,8 @@ Or set the env var: `HERMES_KANBAN_DISPATCH_IN_GATEWAY=false`
 
 Non-dispatch gateways still deliver messages for their own platform adapters
 (Telegram, Discord, etc.) — they just don't poll kanban boards.
+
+The dispatcher applies `max_in_progress` across all active boards on the host.
+Sibling counts use bounded, read-only SQLite probes; they do not initialize,
+migrate, or integrity-scan another board during admission. An unreadable sibling
+keeps the existing fail-open behavior and contributes zero for that tick.

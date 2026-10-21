@@ -6995,6 +6995,67 @@ def dispatch_once(
         )
 
 
+_OTHER_BOARD_COUNT_TIMEOUT_SECONDS = 0.25
+
+
+def count_running_tasks(conn: sqlite3.Connection) -> int:
+    """Return this connection's running-task count, failing open to zero."""
+    try:
+        return int(
+            conn.execute(
+                "SELECT COUNT(*) FROM tasks WHERE status = 'running'"
+            ).fetchone()[0]
+        )
+    except Exception:
+        return 0
+
+
+def count_running_tasks_other_boards(board: Optional[str] = None) -> int:
+    """Return running tasks on sibling boards without initializing them.
+
+    The host-wide concurrency cap must include every board, but admission is a
+    read-only probe.  In particular, it must not call :func:`connect`, whose
+    first open performs schema migration and an integrity scan.  A large or
+    unhealthy sibling board must not stall dispatch on the current board.
+
+    Each existing sibling DB is opened in SQLite read-only mode with a short
+    timeout.  Missing, legacy, busy, or unreadable boards retain the existing
+    fail-open policy and contribute zero.  Resolved-path comparison preserves
+    the single-file behavior of ``HERMES_KANBAN_DB`` overrides.
+    """
+    try:
+        current_path = str(kanban_db_path(board=board).expanduser().resolve())
+        boards = list_boards(include_archived=False)
+    except Exception:
+        return 0
+
+    total = 0
+    for meta in boards:
+        slug = meta.get("slug") or DEFAULT_BOARD
+        other: Optional[sqlite3.Connection] = None
+        try:
+            path = kanban_db_path(board=slug).expanduser()
+            resolved = path.resolve()
+            if str(resolved) == current_path or not path.exists():
+                continue
+            other = sqlite3.connect(
+                resolved.as_uri() + "?mode=ro",
+                uri=True,
+                isolation_level=None,
+                timeout=_OTHER_BOARD_COUNT_TIMEOUT_SECONDS,
+            )
+            total += count_running_tasks(other)
+        except Exception:
+            continue
+        finally:
+            if other is not None:
+                try:
+                    other.close()
+                except Exception:
+                    pass
+    return total
+
+
 def _dispatch_once_locked(
     conn: sqlite3.Connection,
     *,
@@ -7091,13 +7152,14 @@ def _dispatch_once_locked(
     # resource-constrained hosts) can finish what they have before more tasks
     # pile up and time out.
     if max_in_progress is not None and ready_rows:
-        in_progress = conn.execute(
-            "SELECT COUNT(*) FROM tasks WHERE status = 'running'"
-        ).fetchone()[0]
-        if in_progress >= max_in_progress:
+        total_in_progress = (
+            count_running_tasks(conn)
+            + count_running_tasks_other_boards(board)
+        )
+        if total_in_progress >= max_in_progress:
             return result
         # Only spawn enough to reach the cap, respecting max_spawn too.
-        remaining = max_in_progress - in_progress
+        remaining = max_in_progress - total_in_progress
         if max_spawn is None or max_spawn > remaining:
             max_spawn = remaining
     spawned = 0

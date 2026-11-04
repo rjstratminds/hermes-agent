@@ -594,6 +594,13 @@ class CreateTaskBody(BaseModel):
     goal_max_turns: Optional[int] = None
 
 
+def _worker_choice(profile: Optional[str]) -> Optional[str]:
+    try:
+        return kanban_db.validate_assignee_choice(profile)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @router.post("/tasks")
 def create_task(payload: CreateTaskBody, board: Optional[str] = Query(None)):
     board = _resolve_board(board)
@@ -603,7 +610,7 @@ def create_task(payload: CreateTaskBody, board: Optional[str] = Query(None)):
             conn,
             title=payload.title,
             body=payload.body,
-            assignee=payload.assignee,
+            assignee=_worker_choice(payload.assignee),
             created_by="dashboard",
             workspace_kind=payload.workspace_kind,
             workspace_path=payload.workspace_path,
@@ -829,9 +836,10 @@ def update_task(task_id: str, payload: UpdateTaskBody, board: Optional[str] = Qu
 
         # --- assignee ----------------------------------------------------
         if payload.assignee is not None:
+            profile = _worker_choice(payload.assignee)
             try:
                 ok = kanban_db.assign_task(
-                    conn, task_id, payload.assignee or None,
+                    conn, task_id, profile,
                 )
             except RuntimeError as e:
                 raise HTTPException(status_code=409, detail=str(e))
@@ -1168,6 +1176,7 @@ def bulk_update(payload: BulkTaskBody, board: Optional[str] = Query(None)):
     ids = [i for i in (payload.ids or []) if i]
     if not ids:
         raise HTTPException(status_code=400, detail="ids is required")
+    profile = _worker_choice(payload.assignee) if payload.assignee is not None else None
     results: list[dict] = []
     board = _resolve_board(board)
     conn = _conn(board=board)
@@ -1224,12 +1233,12 @@ def bulk_update(payload: BulkTaskBody, board: Optional[str] = Query(None)):
                     try:
                         if payload.reclaim_first:
                             ok = kanban_db.reassign_task(
-                                conn, tid, payload.assignee or None,
+                                conn, tid, profile,
                                 reclaim_first=True,
                             )
                         else:
                             ok = kanban_db.assign_task(
-                                conn, tid, payload.assignee or None,
+                                conn, tid, profile,
                             )
                         if not ok:
                             entry.update(ok=False, error="assign refused")
@@ -1666,7 +1675,7 @@ def reassign_task_endpoint(
     try:
         ok = kanban_db.reassign_task(
             conn, task_id,
-            payload.profile or None,
+            _worker_choice(payload.profile),
             reclaim_first=bool(payload.reclaim_first),
             reason=payload.reason,
         )
@@ -1892,17 +1901,19 @@ def get_stats(board: Optional[str] = Query(None)):
 
 @router.get("/assignees")
 def get_assignees(board: Optional[str] = Query(None)):
-    """Known profiles + per-profile task counts.
+    """Registered choices, with historical missing workers kept diagnostic-only.
 
-    Returns the union of ``~/.hermes/profiles/*`` on disk and every
-    distinct assignee currently used on the board. The dashboard uses
-    this to populate its assignee dropdown so a freshly-created profile
-    appears in the picker before it's been given any task.
+    Membership means configured, not a claim that startup/auth is healthy.
+    Assignment validates this catalog again so a removed profile cannot be used.
     """
     board = _resolve_board(board)
     conn = _conn(board=board)
     try:
-        return {"assignees": kanban_db.known_assignees(conn)}
+        workers = kanban_db.known_assignees(conn)
+        return {
+            "assignees": [worker for worker in workers if worker["assignable"]],
+            "unavailable_assignees": [worker for worker in workers if not worker["assignable"]],
+        }
     finally:
         conn.close()
 

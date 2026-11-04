@@ -2383,6 +2383,27 @@ def _canonical_assignee(assignee: Optional[str]) -> Optional[str]:
     return normalize_profile_name(assignee)
 
 
+def validate_assignee_choice(assignee: Optional[str]) -> Optional[str]:
+    """Validate a new assignment against registered profile choices.
+
+    Historical task labels are diagnostic evidence, not worker registration.
+    None or blank explicitly unassigns; no fallback worker is selected.
+    """
+    if assignee is None or isinstance(assignee, str) and not assignee.strip():
+        return None
+    if not isinstance(assignee, str):
+        raise ValueError("worker must be a registered profile name")
+    profile = _canonical_assignee(assignee)
+    try:
+        choices = list_profiles_on_disk()
+    except (OSError, RuntimeError) as exc:
+        raise ValueError("Worker registry unavailable; assignment held") from exc
+    if profile not in choices:
+        available = ", ".join(choices) or "(none registered)"
+        raise ValueError(f"Unknown worker {assignee!r}. Choose one of: {available}")
+    return profile
+
+
 def create_task(
     conn: sqlite3.Connection,
     *,
@@ -7269,6 +7290,12 @@ def _dispatch_once_locked(
             # of human-pulled work.
             result.skipped_nonspawnable.append(row["id"])
             continue
+        if spawn_fn is None:
+            try:
+                validate_assignee_choice(row_assignee)
+            except ValueError:
+                result.skipped_nonspawnable.append(row["id"])
+                continue
         # Per-profile concurrency cap (#21582): even if there's global
         # headroom, refuse to spawn for an assignee that's already at
         # its in-flight cap. Prevents one profile's local model / API
@@ -7403,6 +7430,12 @@ def _dispatch_once_locked(
         if profile_exists is not None and not profile_exists(row["assignee"]):
             result.skipped_nonspawnable.append(row["id"])
             continue
+        if spawn_fn is None:
+            try:
+                validate_assignee_choice(row["assignee"])
+            except ValueError:
+                result.skipped_nonspawnable.append(row["id"])
+                continue
         if dry_run:
             result.spawned.append((row["id"], row["assignee"], ""))
             continue
@@ -8665,6 +8698,7 @@ def known_assignees(conn: sqlite3.Connection) -> list[dict]:
         {
             "name": name,
             "on_disk": name in on_disk,
+            "assignable": name in on_disk,
             "counts": counts.get(name, {}),
         }
         for name in names

@@ -938,3 +938,10 @@ Kanban is deliberately single-host. `~/.hermes/kanban.db` is a local SQLite file
 ## Design spec
 
 The complete design — architecture, concurrency correctness, comparison with other systems, implementation plan, risks, open questions — lives in `docs/hermes-kanban-v1-spec.pdf`. Read that before filing any behavior-change PR.
+
+
+## Choosing a worker
+
+New dashboard, CLI and agent-tool assignments must choose a registered Hermes profile. The dashboard assignee catalog and the agent board listing expose the available choices; invented names are rejected with the current choices. Names left in old tasks remain visible for diagnosis but do not become selectable workers. Blank assignment explicitly leaves a task unassigned and never chooses another worker silently.
+
+Profiles are revalidated when an assignment is submitted, so deleting a profile after opening the picker does not create a dangling assignment. Registration is distinct from worker health: selection does not claim a worker has started or that its authentication is working. Existing dispatch and failure reporting still apply, and approval requirements remain unchanged.

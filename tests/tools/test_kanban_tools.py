@@ -158,6 +158,11 @@ def worker_env(monkeypatch, tmp_path):
     from pathlib import Path as _Path
     monkeypatch.setattr(_Path, "home", lambda: tmp_path)
 
+    for name in ("a", "factory", "linguist", "peer", "qa", "test-worker", "worker", "x"):
+        profile = home / "profiles" / name
+        profile.mkdir(parents=True)
+        (profile / "config.yaml").write_text("toolsets: []\n", encoding="utf-8")
+
     from hermes_cli import kanban_db as kb
     kb._INITIALIZED_PATHS.clear()
     kb.init_db()
@@ -1804,6 +1809,11 @@ def multi_board_env(monkeypatch, tmp_path):
     from pathlib import Path as _Path
     monkeypatch.setattr(_Path, "home", lambda: tmp_path)
 
+    for name in ("a", "b", "linguist", "worker", "x"):
+        profile = home / "profiles" / name
+        profile.mkdir(parents=True)
+        (profile / "config.yaml").write_text("toolsets: []\n", encoding="utf-8")
+
     from hermes_cli import kanban_db as kb
     kb._INITIALIZED_PATHS.clear()
     # Default board — implicit
@@ -2240,6 +2250,9 @@ def test_create_respects_auto_subscribe_on_create_false(monkeypatch, worker_env,
     # home to avoid mkdir() colliding with the worker's directory.
     home = tmp_path / "gate-home" / ".hermes"
     home.mkdir(parents=True)
+    profile = home / "profiles" / "peer"
+    profile.mkdir(parents=True)
+    (profile / "config.yaml").write_text("toolsets: []\n", encoding="utf-8")
     (home / "config.yaml").write_text(
         "kanban:\n  auto_subscribe_on_create: false\n"
     )

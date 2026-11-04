@@ -491,6 +491,7 @@ def _handle_list(args: dict, **kw) -> str:
                     if truncated and limit < KANBAN_LIST_MAX_LIMIT else None
                 ),
                 "promoted": promoted,
+                "available_assignees": kb.list_profiles_on_disk(),
             })
         finally:
             conn.close()
@@ -903,6 +904,13 @@ def _handle_create(args: dict, **kw) -> str:
             "assignee is required — name the profile that should execute this "
             "task (the dispatcher will only spawn tasks with an assignee)"
         )
+    from hermes_cli.kanban_db import validate_assignee_choice
+    try:
+        assignee = validate_assignee_choice(assignee)
+    except ValueError as exc:
+        return tool_error(str(exc))
+    if assignee is None:
+        return tool_error("assignee is required; choose a registered worker")
     body = args.get("body")
     parents = args.get("parents") or []
     tenant = args.get("tenant") or os.environ.get("HERMES_TENANT")
@@ -1464,8 +1472,8 @@ KANBAN_CREATE_SCHEMA = {
             "assignee": {
                 "type": "string",
                 "description": (
-                    "Profile name that should execute this task "
-                    "(e.g. 'researcher-a', 'reviewer', 'writer'). "
+                    "Registered worker selected from available_assignees. "
+                    "Unknown profile names are rejected. "
                     "Required — tasks without an assignee are never "
                     "dispatched."
                 ),

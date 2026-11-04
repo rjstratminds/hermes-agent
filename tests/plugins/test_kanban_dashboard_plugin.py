@@ -48,6 +48,10 @@ def kanban_home(tmp_path, monkeypatch):
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    for name in ("a", "alice", "b", "bob", "linguist", "new", "newbie", "old", "ops", "researcher", "worker", "x"):
+        profile = home / "profiles" / name
+        profile.mkdir(parents=True)
+        (profile / "config.yaml").write_text("toolsets: []\n", encoding="utf-8")
     kb.init_db()
     return home
 

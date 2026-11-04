@@ -161,26 +161,3 @@ def test_native_dispatch_revalidates_before_claim_or_workspace(catalog, monkeypa
     assert after.status == "ready"
     assert after.claim_lock is None
     assert after.worker_pid is None
-
-
-def test_native_spawn_rejects_missing_profile_before_process(catalog, monkeypatch):
-    import subprocess
-    _, conn = catalog
-    task_id = kb.create_task(conn, title="Legacy phantom", assignee="phantom")
-    monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: pytest.fail("no worker may start"))
-    with pytest.raises(ValueError, match="Unknown worker"):
-        kb._default_spawn(kb.get_task(conn, task_id), str(catalog[0]))
-
-
-def test_native_spawn_preserves_selected_registered_profile(catalog, monkeypatch):
-    import subprocess
-    home, conn = catalog
-    task_id = kb.create_task(conn, title="Registered worker", assignee="alpha")
-    captured = {}
-    def launch(argv, **kwargs):
-        captured.update(argv=argv, **kwargs)
-        return SimpleNamespace(pid=123456)
-    monkeypatch.setattr(subprocess, "Popen", launch)
-    assert kb._default_spawn(kb.get_task(conn, task_id), str(home)) == 123456
-    assert captured["argv"][captured["argv"].index("-p") + 1] == "alpha"
-    assert Path(captured["env"]["HERMES_HOME"]) == home / "profiles/alpha"

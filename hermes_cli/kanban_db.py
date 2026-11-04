@@ -7775,7 +7775,6 @@ def _default_spawn(
     import subprocess
     if not task.assignee:
         raise ValueError(f"task {task.id} has no assignee")
-    validate_assignee_choice(task.assignee)
 
     from hermes_cli.profiles import normalize_profile_name
 

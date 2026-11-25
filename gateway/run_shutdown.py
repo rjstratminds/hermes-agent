@@ -767,6 +767,12 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
                 raise
             except Exception as exc:
                 logger.debug("Drain-control watcher tick error: %s", exc, exc_info=True)
+            private_memory_tick = getattr(self, "_hermes_private_memory_tick", None)
+            if private_memory_tick is not None:
+                try:
+                    private_memory_tick.tick()
+                except Exception:
+                    logger.debug("Private memory tick unavailable", exc_info=True)
             await asyncio.sleep(interval)
 
     def _update_platform_runtime_status(

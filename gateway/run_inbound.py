@@ -20,6 +20,7 @@ from contextlib import suppress
 from pathlib import Path
 
 from agent.i18n import t
+from hermes_requester.gateway import authenticated_handler
 from gateway.config import Platform
 from gateway.inbound_reply_context import reply_pointer
 from gateway.platforms.base import EphemeralReply
@@ -1349,6 +1350,7 @@ class GatewayInboundMixin(
             await self._send_busy_ack_reply(event, self._delivery_adapter_for(source), notice)
         return True, await admit_message(authority, event)
 
+    @authenticated_handler
     async def _handle_message(self, event: MessageEvent) -> Optional[str]:
         """Handle an incoming message from any platform: auth → command check → running-agent
         interrupt → get/create session → build context → run agent → return response."""
@@ -1357,6 +1359,8 @@ class GatewayInboundMixin(
         if _admitted is None:
             return None
         event, source, is_internal = _admitted
+        from hermes_requester.gateway import admit_native_event
+        admit_native_event(self, event, source)
         if not is_internal:
             from hermes_cli.observability.shared_metrics_events import record_gateway_slash_command
             record_gateway_slash_command(event)

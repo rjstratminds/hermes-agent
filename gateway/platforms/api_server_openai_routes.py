@@ -1168,6 +1168,7 @@ class OpenAICompatRoutesMixin:
                     "model": model,
                     "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}], **extra}
         content_sent = False
+        requester_stream_parts = []
         try:
             await response.write(_sse_frame(_chunk({"role": "assistant"})))
             async for delta in _iter_stream_items(stream_q, agent_task, response):
@@ -1187,6 +1188,8 @@ class OpenAICompatRoutesMixin:
                 elif isinstance(delta, tuple) and len(delta) == 2 and delta[0] == "__approval__":
                     await response.write(_sse_frame(delta[1], event="approval.request"))
                 else:
+                    if self.config.extra.get("requester_worker") is True and isinstance(delta, str):
+                        requester_stream_parts.append(delta)
                     if delta:
                         content_sent = True
                     await response.write(_sse_frame(_chunk({"content": delta})))
@@ -1221,11 +1224,13 @@ class OpenAICompatRoutesMixin:
             if not content_sent and not presentation_muted and isinstance(result, dict):
                 fallback_text = _resolve_media_to_data_urls(result.get("final_response") or "")
                 if fallback_text:
+                    requester_stream_parts.append(fallback_text)
                     await response.write(_sse_frame(_chunk({"content": fallback_text})))
             elif not presentation_muted:
                 # Chat chunks can only append: a non-append rewrite follows the streamed text (as in the CLI).
                 tail, appended = _post_stream_transform(result)
                 if tail:
+                    requester_stream_parts.append(tail if appended else _transformed_notice() + tail)
                     await response.write(_sse_frame(_chunk({"content": tail if appended else _transformed_notice() + tail})))
             if finish_reason != "stop":
                 if err_msg and not presentation_muted:
@@ -1235,6 +1240,9 @@ class OpenAICompatRoutesMixin:
                 finish_chunk["hermes"] = _hermes_extras(
                     completed, is_partial, is_failed, "" if presentation_muted else err_msg, finish_reason,
                     budget_exhausted=budget_exhausted)
+            if self.config.extra.get("requester_worker") is True:
+                from hermes_requester.generation import completion_metadata
+                finish_chunk["hermes_requester"] = completion_metadata("".join(requester_stream_parts))
             await response.write(_sse_frame(finish_chunk))
             await response.write(b"data: [DONE]\n\n")
         except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, OSError):

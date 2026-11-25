@@ -293,6 +293,21 @@ def recover_authority_api_turns(adapter, authority):
 
 async def run_api_turn(adapter, *, approval_notify_callback=None, approval_session_key=None, **kwargs):
     admitted = await admit_api_turn_async(adapter, **kwargs)
+    from hermes_requester.fifo import register_api, close_api
+    claim = register_api(adapter, admitted, dict(kwargs,
+        approval_notify_callback=approval_notify_callback, approval_session_key=approval_session_key))
+    try:
+        return await _observe_admitted_api_turn(adapter, admitted,
+            approval_notify_callback=approval_notify_callback, approval_session_key=approval_session_key, **kwargs)
+    except asyncio.CancelledError:
+        await close_api(claim, revoke=True)
+        raise
+    finally:
+        await close_api(claim)
+
+
+async def _observe_admitted_api_turn(adapter, admitted, *, approval_notify_callback=None,
+                                     approval_session_key=None, **kwargs):
     if approval_notify_callback is None or not approval_session_key:
         return await observe_api_turn(admitted, **kwargs)
     # A streaming surface advertises its own run id (``chatcmpl-*`` / ``run_*``): bind it to this

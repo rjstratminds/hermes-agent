@@ -512,7 +512,8 @@ class SessionAuthority:
             from gateway.run_plugin_injection import wake_background_wait
             wake_background_wait(self, ref)
         if live.task is None or live.task.done():
-            live.task = asyncio.create_task(self._drain(ref))
+            from hermes_requester.fifo import scheduling_context
+            live.task = asyncio.create_task(self._drain(ref), context=scheduling_context(self.runner))
             live.task.add_done_callback(_log_drain_failure)
             from gateway.session_runtime_workers import persist_work_count
             live.task.add_done_callback(lambda task: persist_work_count(self, task))
@@ -672,6 +673,9 @@ class SessionAuthority:
         return current if current in self.sessions else session_id
 
     def _admitted(self, ref, event, row):
+        if event is not None:
+            from hermes_requester.fifo import register_native
+            register_native(self, event, row)
         if event is not None:
             event._gateway_accepted = True
             if row['status'] == 'queued' and (committed := getattr(event, '_on_commit', None)) is not None:

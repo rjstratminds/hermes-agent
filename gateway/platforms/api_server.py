@@ -795,7 +795,8 @@ def _admit_api_agent_request(handler):
         token = _api_agent_request_reservation.set(reservation)
         self._pending_agent_requests += 1
         try:
-            return await handler(self, request, *args, **kwargs)
+            from hermes_requester.api import dispatch_api_request
+            return await dispatch_api_request(self, request, handler, *args, **kwargs)
         finally:
             _release_pending_api_work(self, reservation)
             _api_agent_request_reservation.reset(token)
@@ -3651,7 +3652,8 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         already persisted: the transcript's unanswered tail row is adopted from ``conversation_history``
         as THIS turn's user message instead of being appended a second time
         (``agent.session_persistence.adopt_unanswered_turn``; #115325)."""
-        if getattr(self.gateway_runner, "session_authority", None) is not None:
+        from hermes_requester.fifo import executing_api
+        if getattr(self.gateway_runner, "session_authority", None) is not None and not executing_api(self):
             from gateway.session_api_turn import run_api_turn
             return await run_api_turn(self, user_message=user_message, conversation_history=conversation_history,
                 ephemeral_system_prompt=ephemeral_system_prompt, session_id=session_id,
@@ -3694,6 +3696,8 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                         session_model=session_model, confirmed_runtime_lock=confirmed_runtime_lock)
                     if agent_ref is not None:
                         agent_ref[0] = agent
+                    from hermes_requester.fifo import adopt_api_agent
+                    adopt_api_agent(self, agent)
                     if resume_unanswered_turn:
                         # A dispatcher's re-run of a failed delivery turn: the DM's own row is already
                         # in the store (the failed attempt persisted it at turn start), so continue THAT
@@ -3789,6 +3793,17 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                             self._bind_declared_conversation(
                                 getattr(agent, "session_id", None) or session_id, gateway_session_key)
                     clear_session_vars(tokens)
+        if agent_ref is None:
+            agent_ref = [None]
+
+        def _interrupt_requester_worker():
+            agent = agent_ref[0]
+            if agent is not None:
+                try:
+                    request_hard_interrupt(agent, "API requester cancelled")
+                finally:
+                    _reap_disconnected_agent_processes(agent)
+
         self._activate_admitted_request()
         self._inflight_agent_runs += 1
         started_at = time.perf_counter()
@@ -3796,7 +3811,10 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         try:
 # Worker-scoped count rides along so the shutdown close gate still sees the thread
             # after this handler task is cancelled (#116535); released in the worker's finally.
-            result, usage = await _api_runs._submit_api_worker(loop, _run)
+            from hermes_requester.api import run_api_worker
+            result, usage = await run_api_worker(
+                self, _run, interrupt=_interrupt_requester_worker,
+                submit=lambda fn: _api_runs._submit_api_worker(loop, fn))
             return result, usage
         finally:
             self._inflight_agent_runs -= 1

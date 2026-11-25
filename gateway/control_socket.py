@@ -345,6 +345,9 @@ class GatewayControlServer:
                 raise ValueError("request must be a JSON object")
             request_id, verb = request.get("id"), request.get("verb")
             handler = self._handlers.get(verb) if isinstance(verb, str) else None
+            if verb == "bee-submit":
+                from hermes_requester.bee_gateway_ingress import submit
+                handler = lambda: submit(request)
             if isinstance(verb, str) and verb in self.private_handlers:
                 if (not peer_subject or request.get("protocol") != 1
                         or set(request) - {"protocol", "verb", "id", "params"}

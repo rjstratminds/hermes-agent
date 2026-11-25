@@ -1720,6 +1720,14 @@ def _should_wrap_cron_response(job: dict, user_cfg: Any) -> bool:
 def _deliver_result(
     job: dict, content: str, adapters=None, loop=None, *, for_failure: bool = False
 ) -> Optional[str]:
+    from hermes_requester.scheduled import deliver_scheduled
+    return deliver_scheduled(job, content, lambda: _deliver_result_native(
+        job, content, adapters, loop, for_failure=for_failure))
+
+
+def _deliver_result_native(
+    job: dict, content: str, adapters=None, loop=None, *, for_failure: bool = False
+) -> Optional[str]:
     """Deliver job output to the configured target(s). With ``adapters``/``loop`` (gateway
     running) the live adapter is tried first (E2EE rooms can't use the standalone HTTP path), then
     standalone fallback. ``for_failure=True`` routes failure-category notices through the job's

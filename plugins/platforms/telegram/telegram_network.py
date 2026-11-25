@@ -147,7 +147,10 @@ def build_ptb_requests(request_cls, *, fallback_ips: list[str], proxy_url: Optio
                         "connect_budget": _WALK_CONNECT_BUDGET_S, "proxy": classic_proxy(proxy_url, verify)}
     extra = {"proxy": proxy_url} if proxy_url else {}
 
-    def request(limits) -> object:
+    from hermes_requester.transport import telegram_request_class
+    requester_cls = telegram_request_class(request_cls)
+
+    def request(limits, cls) -> object:
         limited = {"limits": limits} if limits is not None else {}
         transport = TelegramFallbackTransport(ips, **transport_kwargs, **limited)
         # A proxied or direct client keeps PTB's own ``proxy=`` shape; the transport serves it as
@@ -155,9 +158,9 @@ def build_ptb_requests(request_cls, *, fallback_ips: list[str], proxy_url: Optio
         # ``trust_env=False``: the proxy was already resolved above (env, NO_PROXY,
         # ``gateway.trust_env``), so httpx must not add its own env-proxy mounts in front.
         route = {"transport": transport} if ips else {"mounts": {"all://": transport}, "trust_env": False}
-        return request_cls(**kwargs, **extra, httpx_kwargs={"verify": verify, **route, **limited})
+        return cls(**kwargs, **extra, httpx_kwargs={"verify": verify, **route, **limited})
 
-    return request(pool), request(updates)
+    return request(pool, requester_cls), request(updates, request_cls)
 
 
 def proxy_target_hosts(base_url: Optional[str], fallback_ips: Iterable[str] = ()) -> list[str]:

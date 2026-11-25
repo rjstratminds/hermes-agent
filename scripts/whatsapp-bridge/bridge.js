@@ -52,6 +52,9 @@ import {
   inboundReadReceiptKeys,
   inferMediaType,
   mediaPayloadForFile,
+  mediaPayloadForVideoFile,
+  mediaPayloadForLocalFile,
+  verifySealedDocument,
   normalizeWhatsAppId,
   pollCreationMessageFromPayload,
   pollUpdateForAggregation,
@@ -185,7 +188,11 @@ function sendWithTimeout(chatId, payload, options = {}, timeoutMs = SEND_TIMEOUT
   let timer;
   const timeoutPromise = new Promise((_, reject) => {
     timer = setTimeout(
-      () => reject(new Error(`sendMessage timed out after ${timeoutMs / 1000}s`)),
+      () => {
+        const error = new Error(`sendMessage timed out after ${timeoutMs / 1000}s`);
+        error.code = 'provider_pending';
+        reject(error);
+      },
       timeoutMs,
     );
   });
@@ -1022,13 +1029,13 @@ app.post('/send-media', async (req, res) => {
       return res.status(404).json({ error: `File not found: ${filePath}` });
     }
 
-    const buffer = readFileSync(filePath);
     const ext = filePath.toLowerCase().split('.').pop();
     const type = mediaType || inferMediaType(ext);
     let msgPayload;
 
     switch (type) {
-      case 'image':
+      case 'image': {
+        const buffer = readFileSync(filePath);
         if (ext === 'gif') {
           // WhatsApp's native animated-GIF UX is an MP4 video payload with
           // gifPlayback=true. Convert when ffmpeg is available; otherwise fall
@@ -1058,10 +1065,14 @@ app.post('/send-media', async (req, res) => {
           msgPayload = mediaPayloadForFile({ buffer, filePath, mediaType: type, caption, fileName });
         }
         break;
-      case 'video':
-        msgPayload = mediaPayloadForFile({ buffer, filePath, mediaType: type, caption, fileName });
+      }
+      case 'video': {
+        const buffer = readFileSync(filePath);
+        msgPayload = mediaPayloadForVideoFile({ buffer, filePath, mediaType: type, caption, fileName });
         break;
+      }
       case 'audio': {
+        const buffer = readFileSync(filePath);
         // WhatsApp only renders a native voice bubble (ptt) when the file is ogg/opus.
         // If the caller passes mp3, wav, m4a etc. (e.g. from Edge TTS / NeuTTS),
         // silently convert to ogg/opus via ffmpeg so ptt is always honoured.
@@ -1090,10 +1101,14 @@ app.post('/send-media', async (req, res) => {
         msgPayload = { audio: audioBuffer, mimetype: audioMime, ptt: audioExt === 'ogg' || audioExt === 'opus' };
         break;
       }
-      case 'document':
-      default:
-        msgPayload = mediaPayloadForFile({ buffer, filePath, mediaType: 'document', caption, fileName });
+      case 'document': {
+        verifySealedDocument(filePath, req.body.sealedDocument);
+        msgPayload = mediaPayloadForLocalFile({ filePath, mediaType: 'document', caption,
+          fileName, sealedDocument: req.body.sealedDocument }, readFileSync);
         break;
+      }
+      default:
+        throw new Error('Unsupported media type');
     }
 
     msgPayload = addMentions(msgPayload, mentions);
@@ -1103,6 +1118,13 @@ app.post('/send-media', async (req, res) => {
     messageStore.remember(sent);
     res.json({ success: true, messageId: sent?.key?.id });
   } catch (err) {
+    if (err?.code === 'provider_pending') {
+      return res.status(202).json({
+        status: 'provider_pending',
+        automaticReplay: false,
+        reconciliation: 'provider_status_interface_unavailable',
+      });
+    }
     res.status(500).json({ error: err.message });
   }
 });

@@ -1,6 +1,8 @@
 import path from 'path';
-import { mkdirSync, writeFileSync } from 'fs';
-import { randomBytes } from 'crypto';
+import { closeSync, constants as fsConstants, fstatSync, lstatSync, mkdirSync,
+  openSync, readSync, realpathSync, writeFileSync } from 'fs';
+import { createHash, randomBytes } from 'crypto';
+import { execFileSync } from 'child_process';
 import { format } from 'util';
 
 export const MIME_MAP = {
@@ -672,6 +674,146 @@ export function mediaPayloadForFile({ buffer, filePath, mediaType, caption, file
       };
     default:
       return null;
+  }
+}
+
+export function videoDisplayDimensions(buffer) {
+  if (!Buffer.isBuffer(buffer) || buffer.length === 0) {
+    throw new Error('video bytes unavailable');
+  }
+  let result;
+  try {
+    result = JSON.parse(execFileSync('/usr/bin/ffprobe', [
+      '-v', 'error', '-protocol_whitelist', 'pipe',
+      '-format_whitelist', 'mov,matroska,webm,avi',
+      '-select_streams', 'v:0', '-show_entries',
+      'stream=width,height,sample_aspect_ratio:stream_tags=rotate:stream_side_data=rotation',
+      '-of', 'json', 'pipe:0',
+    ], { input: buffer, timeout: 10000, maxBuffer: 16384 }).toString('utf8'));
+  } catch (error) {
+    // ffprobe may finish reading headers before the whole input pipe is written.
+    // Accept only its successful, bounded output; all other failures stay closed.
+    if (error?.code !== 'EPIPE' || error.status !== 0 || error.signal !== null
+        || !Buffer.isBuffer(error.stdout) || error.stdout.length === 0
+        || error.stdout.length > 16384 || error.stderr?.length) {
+      throw new Error('video dimensions unavailable');
+    }
+    try {
+      result = JSON.parse(error.stdout.toString('utf8'));
+    } catch {
+      throw new Error('video dimensions unavailable');
+    }
+  }
+  const video = result?.streams;
+  if (!Array.isArray(video) || video.length !== 1) {
+    throw new Error('video stream dimensions ambiguous');
+  }
+  const stream = video[0];
+  let { width, height } = stream;
+  if (![width, height].every(value => Number.isInteger(value) && value > 0 && value <= 16384)) {
+    throw new Error('video dimensions invalid');
+  }
+  const aspect = stream.sample_aspect_ratio;
+  if (aspect && aspect !== 'N/A') {
+    const ratio = /^([1-9][0-9]{0,3}):([1-9][0-9]{0,3})$/.exec(aspect);
+    if (!ratio) throw new Error('video pixel aspect invalid');
+    width = Math.round(width * Number(ratio[1]) / Number(ratio[2]));
+  }
+  const rotation = stream.side_data_list?.find(row => row.rotation !== undefined)?.rotation
+    ?? Number(stream.tags?.rotate ?? 0);
+  if (!Number.isFinite(rotation) || !Number.isInteger(rotation) || rotation % 90 !== 0) {
+    throw new Error('video rotation invalid');
+  }
+  if (((rotation % 360) + 360) % 180 === 90) [width, height] = [height, width];
+  if (![width, height].every(value => Number.isInteger(value) && value > 0 && value <= 16384)) {
+    throw new Error('video display dimensions invalid');
+  }
+  return { width, height };
+}
+
+export function mediaPayloadForVideoFile(options, probe = videoDisplayDimensions) {
+  const { width, height } = probe(options.buffer);
+  if (![width, height].every(value => Number.isInteger(value) && value > 0 && value <= 16384)) {
+    throw new Error('video dimensions invalid');
+  }
+  return {
+    ...mediaPayloadForFile({ ...options, mediaType: 'video' }),
+    width, height,
+  };
+}
+
+export function mediaPayloadForLocalFile(
+  { filePath, mediaType, caption, fileName, sealedDocument },
+  readFile,
+) {
+  const ext = filePath.toLowerCase().split('.').pop();
+  const type = mediaType || inferMediaType(ext);
+  if (type === 'document') {
+    const name = fileName || path.basename(filePath);
+    const mime = MIME_MAP[ext] || 'application/octet-stream';
+    if (!sealedDocument || typeof sealedDocument !== 'object'
+        || sealedDocument.fileName !== name || sealedDocument.mimeType !== mime
+        || !/^[0-9a-f]{64}$/.test(sealedDocument.sha256)
+        || !Number.isSafeInteger(sealedDocument.size) || sealedDocument.size < 0
+        || typeof name !== 'string' || !name || name.length > 255
+        || name === '.' || name === '..' || path.basename(name) !== name
+        || /[\\/\u0000-\u001f\u007f]/.test(name)) {
+      throw new Error('sealed document binding is invalid');
+    }
+    return {
+      document: { url: filePath },
+      fileName: name,
+      caption: caption || undefined,
+      mimetype: mime,
+    };
+  }
+  if (typeof readFile !== 'function') throw new Error('local media reader is required');
+  return mediaPayloadForFile({
+    buffer: readFile(filePath), filePath, mediaType: type, caption, fileName,
+  });
+}
+
+export function verifySealedDocument(filePath, sealedDocument) {
+  if (!path.isAbsolute(filePath) || realpathSync(filePath) !== filePath) {
+    throw new Error('sealed document path is not canonical');
+  }
+  if (!sealedDocument || typeof sealedDocument !== 'object'
+      || Object.keys(sealedDocument).sort().join(',') !== 'fileName,mimeType,sha256,size'
+      || !/^[0-9a-f]{64}$/.test(sealedDocument.sha256)
+      || !Number.isSafeInteger(sealedDocument.size) || sealedDocument.size < 0) {
+    throw new Error('sealed document metadata is invalid');
+  }
+  const info = lstatSync(filePath);
+  const parent = lstatSync(path.dirname(filePath));
+  const uid = typeof process.getuid === 'function' ? process.getuid() : info.uid;
+  if (!info.isFile() || info.isSymbolicLink() || info.uid !== uid
+      || (info.mode & 0o777) !== 0o400 || info.size !== sealedDocument.size
+      || !parent.isDirectory() || parent.isSymbolicLink() || parent.uid !== uid
+      || (parent.mode & 0o777) !== 0o700
+      || !path.basename(path.dirname(filePath)).startsWith('egress-')) {
+    throw new Error('sealed document path is not private');
+  }
+  const descriptor = openSync(filePath, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+  const digest = createHash('sha256');
+  const chunk = Buffer.allocUnsafe(1024 * 1024);
+  let total = 0;
+  try {
+    const opened = fstatSync(descriptor);
+    if (!opened.isFile() || opened.uid !== uid || (opened.mode & 0o777) !== 0o400
+        || opened.size !== sealedDocument.size) {
+      throw new Error('sealed document changed before streaming');
+    }
+    for (;;) {
+      const count = readSync(descriptor, chunk, 0, chunk.length, null);
+      if (count === 0) break;
+      digest.update(chunk.subarray(0, count));
+      total += count;
+    }
+  } finally {
+    closeSync(descriptor);
+  }
+  if (total !== sealedDocument.size || digest.digest('hex') !== sealedDocument.sha256) {
+    throw new Error('sealed document digest differs');
   }
 }
 

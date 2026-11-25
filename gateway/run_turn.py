@@ -539,6 +539,9 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         Per-profile like GATEWAY_PROXY_KEY: under multiplex a raw environ read would ship a secondary's
         turns (authenticated with ITS scoped key) to the default profile's proxy. Same fallback shape as
         the key — only ``UnscopedSecretError`` (the unscoped default-profile path) reads the env."""
+        if getattr(self, "_hermes_requester_runtime", None) is not None:
+            from hermes_requester.worker import native_proxy_route
+            return native_proxy_route(self)
         from gateway.run import _load_gateway_config
         from agent.secret_scope import UnscopedSecretError, get_secret
         try:
@@ -689,7 +692,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
 
         _thread_metadata: Optional[dict[str, Any]] = self._thread_metadata_for_source(source, event_message_id)
         _stream_consumer = (
-            None if scheduled_heartbeat
+            None if scheduled_heartbeat or getattr(self, "_hermes_requester_runtime", None) is not None
             else self._proxy_stream_consumer(source, event_message_id, _thread_metadata, _run_still_current)
         )
         stream_task = asyncio.create_task(_stream_consumer.run()) if _stream_consumer else None
@@ -700,7 +703,16 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                 await _adapter.send_typing(source.chat_id, metadata=typing_metadata_for_turn(
                     _adapter, source.chat_id, event_message_id, _thread_metadata))
 
+        requester_request = {"json": body}
+        if getattr(self, "_hermes_requester_runtime", None) is not None:
+            from hermes_requester.reference_topic_recall import prepare_relay_reference_context
+            await prepare_relay_reference_context(self, source, session_id)
+            from hermes_requester.worker import native_proxy_request
+            proxy_url, headers, requester_body = native_proxy_request(self, source, session_id, body)
+            requester_request = {"data": requester_body}
+
         full_response = ""
+        requester_metadata = None
         _start = time.time()
         saw_done = False
 
@@ -709,7 +721,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
 
             Malformed frames (bad JSON, ``choices: [null]``, non-dict deltas) are skipped —
             one bad chunk must not abort the whole stream."""
-            nonlocal full_response
+            nonlocal full_response, requester_metadata
             line = line.strip()
             if not line.startswith("data: "):
                 return False
@@ -717,7 +729,10 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             if data.strip() == "[DONE]":
                 return True
             try:
-                choices = json.loads(data).get("choices") or []
+                obj = json.loads(data)
+                if "hermes_requester" in obj:
+                    requester_metadata = obj["hermes_requester"]
+                choices = obj.get("choices") or []
                 content = choices[0].get("delta", {}).get("content", "") if choices else ""
             except (json.JSONDecodeError, TypeError, AttributeError, IndexError):
                 return False
@@ -732,9 +747,11 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             # (DNS fail, firewall, remote down) fails fast instead of hanging on the OS default.
             _timeout = ClientTimeout(total=0, sock_read=1800, sock_connect=30)
             async with _AioClientSession(timeout=_timeout) as session:
-                async with session.post(f"{proxy_url}/v1/chat/completions", json=body, headers=headers) as resp:
+                async with session.post(f"{proxy_url}/v1/chat/completions", **requester_request, headers=headers) as resp:
                     if resp.status != 200:
                         error_text = await resp.text()
+                        if getattr(self, "_hermes_requester_runtime", None) is not None:
+                            raise ConnectionError("requester_worker_response_unavailable")
                         logger.warning("Proxy error (%d) from %s: %s", resp.status, safe_proxy_url_for_log(proxy_url), error_text[:500])
                         return self._proxy_error_result(t("gateway.proxy.http_error", status=resp.status, error=error_text[:300]))
 
@@ -765,13 +782,13 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                             "Proxy SSE stream from %s ended without [DONE] — response may be truncated "
                             "(%d chars received)", safe_proxy_url_for_log(proxy_url), len(full_response),
                         )
-                        if not full_response:
+                        if not full_response and getattr(self, "_hermes_requester_runtime", None) is None:
                             return self._proxy_error_result(t("gateway.proxy.closed_early"))
         except asyncio.CancelledError:
             raise
         except Exception as e:
             logger.error("Proxy connection error to %s: %s", safe_proxy_url_for_log(proxy_url), describe_proxy_error(e, proxy_url) or e)
-            if not full_response:
+            if not full_response and getattr(self, "_hermes_requester_runtime", None) is None:
                 return self._proxy_error_result(t("gateway.proxy.connection_error", error=describe_proxy_error(e, proxy_url) or e))
             # Partial response — return what we got
         finally:
@@ -786,6 +803,9 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         _elapsed = time.time() - _start
         if not _run_still_current():
             return _stale_result("result")
+        if getattr(self, "_hermes_requester_runtime", None) is not None:
+            from hermes_requester.delivery import finalize_native_proxy
+            full_response = await finalize_native_proxy(self, source, full_response, requester_metadata)
         logger.info(
             "proxy response: url=%s session=%s time=%.1fs response=%d chars",
             safe_proxy_url_for_log(proxy_url), (session_id or "")[:20], _elapsed, len(full_response),

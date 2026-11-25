@@ -360,8 +360,22 @@ async def _start_gateway_start_control_socket(runner):
                 result = {"pending": True, "served_profiles": runner.served_profile_names()}
             return {"multiplex": bool(getattr(runner.config, "multiplex_profiles", False)), **result}
 
+        from hermes_requester.reference_publication import build_reference_delivery_drain_handler
+        from hermes_requester.reference_topic_lookup import build_reference_topic_read_issuer
+        from hermes_requester.reference_memory_tick import install_private_memory_tick
+        requester_controls = {}
+        reference_delivery = build_reference_delivery_drain_handler(
+            runner=runner, session_store=runner.session_store, canonical_memory_enabled=True)
+        if reference_delivery is not None:
+            requester_controls["drain-reference-publication"] = reference_delivery
+        reference_issuer = build_reference_topic_read_issuer(runner=runner)
+        if reference_issuer is not None:
+            runner._reference_topic_recall_issuer = reference_issuer
+        memory_tick = install_private_memory_tick(
+            runner=runner, session_store=runner.session_store, enabled=True)
+        requester_controls["drain-reference-memory"] = memory_tick.drain_bounded
         _control_server = GatewayControlServer(
-            verb_handlers={"pause-for-update": _pause_for_update_handler, "identify": _identify_runtime,
+            verb_handlers={**requester_controls, "pause-for-update": _pause_for_update_handler, "identify": _identify_runtime,
                            "rescan-profiles": _rescan_profiles_handler,
                            "migrate-profile-identity": migrate_profile_identity_verb(runner),
                            "unserve-profile": unserve_profile_verb(runner),

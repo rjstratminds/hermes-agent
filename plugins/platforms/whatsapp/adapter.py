@@ -747,7 +747,8 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
         import aiohttp
         self._bridge_process = managed_process
         # Default headers: every send/edit/media/typing/read/poll call is authenticated without per-call-site changes.
-        self._http_session = aiohttp.ClientSession(headers=_bridge_auth_headers(self._bridge_token))
+        from hermes_requester.transport import whatsapp_session
+        self._http_session = whatsapp_session(aiohttp.ClientSession, headers=_bridge_auth_headers(self._bridge_token))
         self._poll_task = asyncio.create_task(self._poll_messages())
 
     def _bridge_package_hash(self) -> str:
@@ -1594,7 +1595,8 @@ async def _standalone_send(pconfig, chat_id, message, *, thread_id=None, media_f
         bridge_url = f"http://127.0.0.1:{bridge_port}"
         # No default bearer: aiohttp merges session headers into every request, /auth-proof included, and the
         # challenge must reach the listener credential-free. Requests made after the proof pass it explicitly.
-        async with aiohttp.ClientSession() as session:
+        from hermes_requester.transport import whatsapp_session
+        async with whatsapp_session(aiohttp.ClientSession) as session:
             # Whose bridge holds the port is checked before anything is posted: on a shared port another profile's
             # bridge would deliver from that profile's WhatsApp account. The challenge-first probe also refuses a
             # listener that does not hold this session's token, so the bearer is never handed to an impostor.

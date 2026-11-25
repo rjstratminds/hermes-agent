@@ -147,7 +147,9 @@ def _telegram_bot(token, extra=None):
         logger.warning("send_message: failed to build the Telegram request (%s), using PTB defaults",
                        describe_proxy_error(request_err, proxy) or _sanitize_error_text(request_err),
                        exc_info=describe_proxy_error(request_err, proxy) is None)
-    return Bot(token=token, **urls)
+    from telegram.request import HTTPXRequest
+    from hermes_requester.transport import telegram_default_request
+    return Bot(token=token, **telegram_default_request(HTTPXRequest), **urls)
 
 
 def _telegram_thread_kwargs(thread_id):

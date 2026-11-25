@@ -265,6 +265,20 @@ class TestBuildSkillsSystemPrompt:
 
 
 
+    def test_guidance_scopes_skill_loading_and_maintenance(self, monkeypatch, tmp_path):
+        from agent.prompt_builder import SKILLS_GUIDANCE
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        monkeypatch.delenv("HERMES_SINGLE_QUERY_SESSION", raising=False)
+        skill = tmp_path / "skills" / "domain" / "example" / "SKILL.md"
+        skill.parent.mkdir(parents=True)
+        skill.write_text("---\nname: example\ndescription: Example domain procedure\n---\nProcedure.")
+        result = build_skills_system_prompt()
+        assert "example" in result and "materially helps" in result
+        assert "in parallel" in result and "current policy" in result
+        assert "even partially relevant" not in result
+        assert "update it before finishing" not in result
+        assert "skill_manage" not in SKILLS_GUIDANCE
+
     def test_deduplicates_skills(self, monkeypatch, tmp_path):
         monkeypatch.setenv("HERMES_HOME", str(tmp_path))
         cat_dir = tmp_path / "skills" / "tools"

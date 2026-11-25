@@ -146,6 +146,22 @@ class TestProjectFacts:
 
 
 
+    def test_formatters_are_separate_from_available_checks(self, tmp_path):
+        (tmp_path / "package.json").write_text(json.dumps({"scripts": {
+            "lint": "eslint .", "format": "prettier --write .",
+        }}))
+        (tmp_path / "pytest.ini").touch()
+        (tmp_path / "Makefile").write_text("test:\nfmt:\n")
+        facts = cc.detect_project_facts(tmp_path)
+        assert set(facts.verify_commands) == {"npm run lint", "pytest", "make test"}
+        assert set(facts.format_commands) == {"npm run format", "make fmt"}
+        block = cc.build_coding_workspace_block(tmp_path)
+        checks = next(line for line in block.splitlines() if "Available check commands:" in line)
+        formatting = next(line for line in block.splitlines() if "may rewrite files" in line)
+        assert "smallest check" in checks and "make fmt" not in checks
+        assert "make fmt" in formatting and "npm run format" in formatting
+        assert cc.project_facts_for(tmp_path)["verifyCommands"] == facts.verify_commands
+
     def test_detect_project_facts_structured(self, tmp_path):
         (tmp_path / "package.json").write_text(
             json.dumps({"scripts": {"test": "vitest", "dev": "vite"}})
@@ -167,7 +183,7 @@ class TestProjectFacts:
         (tmp_path / "pnpm-lock.yaml").write_text("")
         facts = cc.project_facts_for(tmp_path)
         assert facts is not None
-        verify_line = cc.build_coding_workspace_block(tmp_path).split("Verify:")[1].splitlines()[0]
+        verify_line = cc.build_coding_workspace_block(tmp_path).split("Available check commands:")[1].splitlines()[0]
         assert facts["verifyCommands"]
         for cmd in facts["verifyCommands"]:
             assert cmd in verify_line

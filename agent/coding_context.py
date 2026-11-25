@@ -16,7 +16,7 @@ import logging
 import os
 import re
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
@@ -54,7 +54,8 @@ _JS_LOCKFILES = (
     ("pnpm-lock.yaml", "pnpm"), ("bun.lockb", "bun"), ("bun.lock", "bun"), ("yarn.lock", "yarn"), ("package-lock.json", "npm"),
 )
 # package.json scripts / Makefile targets worth surfacing as verify commands.
-_VERIFY_TARGETS = ("test", "tests", "lint", "typecheck", "check", "build", "fmt", "format")
+_VERIFY_TARGETS = ("test", "tests", "lint", "typecheck", "check", "build")
+_FORMAT_TARGETS = ("fmt", "format")
 _MAX_VERIFY_COMMANDS = 8
 _MAX_FACT_FILE_BYTES = 256 * 1024
 _GIT_TIMEOUT = 2.5
@@ -479,11 +480,13 @@ class ProjectFacts:
     package_managers: list[str]
     verify_commands: list[str]
     context_files: list[str]
+    format_commands: list[str] = field(default_factory=list)
 
 
 def detect_project_facts(root: Path) -> ProjectFacts:
     """Detect manifests, package manager(s), verify commands, context files (single source of truth)."""
     verify: list[str] = []
+    format_commands: list[str] = []
     if (root / "scripts" / "run_tests.sh").is_file():
         verify.append("scripts/run_tests.sh")
     if (root / "package.json").is_file():
@@ -493,11 +496,16 @@ def detect_project_facts(root: Path) -> ProjectFacts:
             scripts = {}
         js_pm = next((pm for lock, pm in _JS_LOCKFILES if (root / lock).is_file()), "npm")
         verify.extend(f"{js_pm} run {name}" for name in _VERIFY_TARGETS if name in scripts)
+        format_commands.extend(f"{js_pm} run {name}" for name in _FORMAT_TARGETS if name in scripts)
     if (root / "pytest.ini").is_file() or "[tool.pytest" in _read_small(root / "pyproject.toml"):
         verify.append("pytest")
     makefile = _read_small(root / "Makefile")
     verify.extend(
         f"make {name}" for name in _VERIFY_TARGETS
+        if makefile and re.search(rf"^{re.escape(name)}\s*:", makefile, re.MULTILINE)
+    )
+    format_commands.extend(
+        f"make {name}" for name in _FORMAT_TARGETS
         if makefile and re.search(rf"^{re.escape(name)}\s*:", makefile, re.MULTILINE)
     )
     return ProjectFacts(
@@ -507,6 +515,7 @@ def detect_project_facts(root: Path) -> ProjectFacts:
         )),
         verify_commands=list(dict.fromkeys(verify))[:_MAX_VERIFY_COMMANDS],
         context_files=[c for c in _CONTEXT_FILES if (root / c).is_file()],
+        format_commands=format_commands,
     )
 
 
@@ -528,6 +537,7 @@ def project_facts_for(cwd: Optional[str | Path] = None) -> Optional[dict[str, An
         "manifests": f.manifests,
         "packageManagers": f.package_managers,
         "verifyCommands": f.verify_commands,
+        "formatCommands": f.format_commands,
         "contextFiles": f.context_files,
     }
 
@@ -589,7 +599,12 @@ def build_coding_workspace_block(cwd: Optional[str | Path] = None) -> str:
         managers = f" ({'/'.join(f.package_managers)})" if f.package_managers else ""
         lines.append(f"- Project: {', '.join(f.manifests[:6])}{managers}")
     if f.verify_commands:
-        lines.append(f"- Verify: {'; '.join(f.verify_commands)}")
+        lines.append(
+            f"- Available check commands: {', '.join(f.verify_commands)}. "
+            "Inspect selection and arguments, then run the smallest check covering "
+            "the change. Broaden only for a dependency, failure, or required gate.")
+    if f.format_commands:
+        lines.append(f"- Format commands (may rewrite files): {', '.join(f.format_commands)}")
     if f.context_files:
         lines.append(f"- Context files: {', '.join(f.context_files)}")
     return "\n".join(lines)

@@ -70,7 +70,7 @@ class XAIWebSearchProvider(BaseWebSearchProvider):
                 return _fail("Interrupted")
         except Exception:
             pass
-        creds = resolve_xai_http_credentials()
+        creds = resolve_xai_http_credentials(subscription_responses=True)
         api_key = str(creds.get("api_key") or "").strip()
         base_url = str(creds.get("base_url") or "https://api.x.ai/v1").strip().rstrip("/")
         if not api_key:
@@ -92,7 +92,7 @@ class XAIWebSearchProvider(BaseWebSearchProvider):
         logger.info("xAI web search via %s: '%s' (limit=%d, model=%s)", base_url, query, limit, model)
         data, error = self._post_responses(
             base_url, payload, api_key, _coerce(float, cfg.get("timeout", DEFAULT_TIMEOUT), DEFAULT_TIMEOUT),
-            is_oauth_path=(creds.get("provider") == "xai-oauth"),
+            is_oauth_path=(creds.get("provider") == "xai-oauth"), onecli_proxy_url=creds.get("onecli_proxy_url"),
         )
         if error:
             return error
@@ -117,7 +117,7 @@ class XAIWebSearchProvider(BaseWebSearchProvider):
         return {"type": "web_search", "filters": filters} if filters else {"type": "web_search"}
 
     @staticmethod
-    def _post_responses(base_url: str, payload: dict[str, Any], api_key: str, timeout: float, *, is_oauth_path: bool) -> tuple[Any, Optional[dict[str, Any]]]:
+    def _post_responses(base_url: str, payload: dict[str, Any], api_key: str, timeout: float, *, is_oauth_path: bool, onecli_proxy_url=None) -> tuple[Any, Optional[dict[str, Any]]]:
         """POST ``/responses`` → ``(parsed_json, None)`` or ``(None, failure_envelope)``.
 
         Two attempts: on a first-call 401 with OAuth creds, force-refresh once and retry
@@ -129,7 +129,7 @@ class XAIWebSearchProvider(BaseWebSearchProvider):
         def _refreshed_key() -> str:
             """New bearer after a 401, or "" when refresh fails / returns the same token (retry would be pointless)."""
             try:
-                key = str(resolve_xai_http_credentials(force_refresh=True, api_key_hint=api_key).get("api_key") or "").strip()
+                key = str(resolve_xai_http_credentials(subscription_responses=True, force_refresh=True, api_key_hint=api_key).get("api_key") or "").strip()
                 return key if key != api_key else ""
             except Exception as refresh_exc:
                 logger.warning("xAI web search OAuth refresh after 401 failed: %s", refresh_exc)
@@ -138,7 +138,11 @@ class XAIWebSearchProvider(BaseWebSearchProvider):
         resp = None
         for attempt in range(2):
             try:
-                resp = httpx.post(f"{base_url}/responses", headers=headers, json=payload, timeout=timeout)
+                from agent.xai_subscription import verify_subscription, validate_subscription_base_url, proxy_kwargs
+                validate_subscription_base_url(base_url)
+                headers.update(verify_subscription(api_key, proxy_url=onecli_proxy_url))
+                headers["x-grok-model-override"] = payload["model"]
+                resp = httpx.post(f"{base_url}/responses", headers=headers, json=payload, timeout=timeout, follow_redirects=False, **proxy_kwargs(onecli_proxy_url))
                 resp.raise_for_status()
                 break
             except httpx.HTTPStatusError as exc:

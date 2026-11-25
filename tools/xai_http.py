@@ -60,7 +60,9 @@ def hermes_xai_user_agent() -> str:
 
 def hermes_xai_default_headers() -> dict[str, str]:
     """Default headers for OpenAI-SDK and raw HTTP clients talking to xAI (replaces the SDK User-Agent)."""
-    return {"User-Agent": hermes_xai_user_agent()}
+    from agent.xai_subscription import subscription_headers
+
+    return {"User-Agent": hermes_xai_user_agent(), **subscription_headers()}
 
 
 _TRUE_WORDS = {"1", "true", "yes", "on", "enabled"}
@@ -174,56 +176,192 @@ def _xai_base_url_override() -> str:
     return str(get_env_value("HERMES_XAI_BASE_URL") or get_env_value("XAI_BASE_URL") or "").strip().rstrip("/")
 
 
+def _xai_subscription_oauth_only() -> bool:
+    from hermes_cli.subscription_routing import oauth_only_families
+    return "xai" in oauth_only_families()
+
+
+def _resolve_explicit_xai_base_url(default: str = "https://api.x.ai/v1") -> str:
+    """Base URL for the explicit-API-key path.
+
+    Honors ``HERMES_XAI_BASE_URL`` then ``XAI_BASE_URL`` (the same override
+    pair the OAuth branch reads) and pins the origin with
+    :func:`hermes_cli.auth._xai_validate_inference_base_url` so a tampered
+    env override can't exfiltrate the bearer; on rejection it falls back to
+    the default rather than raising.
+    """
+    override = str(
+        get_env_value("HERMES_XAI_BASE_URL")
+        or get_env_value("XAI_BASE_URL")
+        or ""
+    ).strip().rstrip("/")
+    from urllib.parse import urlsplit
+
+    parsed = urlsplit(override)
+    host = (parsed.hostname or "").lower()
+    if (
+        parsed.scheme == "https"
+        and (host == "x.ai" or host.endswith(".x.ai"))
+        and not parsed.username
+        and not parsed.password
+    ):
+        return override
+    return default
+
+
 def resolve_xai_http_credentials(
-    *, force_refresh: bool = False, api_key_hint: Optional[str] = None, prefer_api_key: bool = False,
+    *,
+    force_refresh: bool = False,
+    api_key_hint: Optional[str] = None,
+    prefer_api_key: bool = False,
+    subscription_responses: bool = False,
 ) -> dict[str, str]:
     """Resolve bearer credentials for direct xAI HTTP endpoints.
 
-    Default order: Hermes-managed xAI OAuth, then ``XAI_API_KEY`` (via ``get_env_value`` so
-    ``~/.hermes/.env`` keys count). ``prefer_api_key=True`` inverts that for API-metered
-    endpoints where the subscription OAuth bearer authorizes but misbehaves (x_search answers
-    without citations, TTS 403s). Both branches honor ``HERMES_XAI_BASE_URL``/``XAI_BASE_URL``
-    behind the same origin-pinning validation. ``force_refresh=True`` forces an OAuth refresh;
-    pass the rejected bearer as ``api_key_hint`` so a multi-account pool refreshes the issuing
-    entry, not whichever its strategy selects first.
+    Prefers Hermes-managed xAI OAuth credentials when available, then falls back
+    to ``XAI_API_KEY`` resolved via ``hermes_cli.config.get_env_value`` so keys
+    stored in ``~/.hermes/.env`` (the standard Hermes location) are honored —
+    not just ones already exported into ``os.environ``. This keeps direct xAI
+    endpoints (images, TTS, STT, etc.) aligned with the main runtime auth model
+    and preserves the regression contract from PR #17140 / #17163.
 
-    Prefers Hermes-managed xAI OAuth credentials when available, then falls back to ``XAI_API_KEY`` resolved
-    via ``hermes_cli.config.get_env_value`` so keys stored in ``~/.hermes/.env`` (the standard Hermes
-    location) are honored — not just ones already exported into ``os.environ``. This keeps direct xAI
-    endpoints (images, TTS, STT, etc.) aligned with the main runtime auth model and preserves the regression
-    contract from PR #17140 / #17163.
-    The key is read through :func:`tools.tool_backend_helpers.resolve_provider_secret` so profile secret
-    scoping is identical to the fallback branch, and the base URL honors ``HERMES_XAI_BASE_URL`` /
-    ``XAI_BASE_URL`` behind the same origin-pinning validation as the OAuth branch. See #87045, #88040.
+    Set ``prefer_api_key=True`` to invert that order: check the explicit
+    ``XAI_API_KEY`` first and use OAuth only as the fallback. This is for
+    API-metered endpoints where a subscription OAuth bearer *authorizes* but
+    misbehaves — ``/v1/responses`` x_search answers in a degraded Grok
+    explanatory mode with no citations (#88040), and ``/v1/tts`` returns 403
+    (#87045). The key is read through
+    :func:`tools.tool_backend_helpers.resolve_provider_secret` so profile
+    secret scoping is identical to the fallback branch, and the base URL
+    honors ``HERMES_XAI_BASE_URL`` / ``XAI_BASE_URL`` behind the same
+    origin-pinning validation as the OAuth branch.
+
+    Set ``force_refresh=True`` to perform an unconditional OAuth refresh.
+    Reactive callers should also pass the rejected bearer as ``api_key_hint``
+    so a freshly loaded multi-account pool refreshes the exact issuing entry,
+    not whichever entry its strategy would otherwise select first.
+
+    Set ``subscription_responses=True`` only for the guarded native Responses
+    route. It requires xAI OAuth credentials at the fixed subscription origin
+    and never evaluates an API-key source. Direct tools remain on the existing
+    credential/storage API and are refused when subscription-only policy applies.
     """
-    import hermes_cli.auth as auth_mod
-    if prefer_api_key and (explicit_key := str(_resolve_explicit_xai_api_key() or "").strip()):
-        # Origin-pinned so a tampered env override can't exfiltrate the bearer; rejection -> default URL.
-        override = _xai_base_url_override()
-        base_url = auth_mod._xai_validate_inference_base_url(override, fallback=DEFAULT_XAI_BASE_URL)
-        return {"provider": "xai", "api_key": explicit_key, "base_url": base_url}
+    from agent.xai_subscription import (
+        SUBSCRIPTION_BASE_URL,
+        XAISubscriptionError,
+        check_containment,
+        validate_subscription_base_url,
+    )
+
+    if subscription_responses:
+        from agent.credential_pool import load_pool
+
+        pool = load_pool("xai-oauth")
+        entry = (
+            pool.try_refresh_matching(api_key_hint)
+            if force_refresh
+            else pool.select()
+        )
+        if entry is not None:
+            source = str(getattr(entry, "source", "") or "")
+            base_url = (
+                SUBSCRIPTION_BASE_URL
+                if source == "manual:onecli"
+                else (
+                    getattr(entry, "runtime_base_url", None)
+                    or getattr(entry, "base_url", None)
+                    or SUBSCRIPTION_BASE_URL
+                )
+            )
+            return {
+                "provider": "xai-oauth",
+                "base_url": validate_subscription_base_url(base_url),
+                "api_key": (
+                    getattr(entry, "runtime_api_key", None)
+                    or getattr(entry, "access_token", "")
+                ),
+                "onecli_proxy_url": getattr(entry, "onecli_proxy_url", None),
+            }
+
+        from hermes_cli.auth import resolve_xai_oauth_runtime_credentials
+
+        resolved = resolve_xai_oauth_runtime_credentials(
+            force_refresh=force_refresh
+        )
+        resolved["provider"] = "xai-oauth"
+        resolved["base_url"] = validate_subscription_base_url(
+            resolved.get("base_url") or SUBSCRIPTION_BASE_URL
+        )
+        return resolved
+
+    check_containment()
+    if _xai_subscription_oauth_only():
+        raise XAISubscriptionError("xai_direct_tool_subscription_unavailable")
+
+    oauth_only = _xai_subscription_oauth_only()
+    if prefer_api_key and not oauth_only:
+        explicit_key = str(_resolve_explicit_xai_api_key() or "").strip()
+        if explicit_key:
+            return {
+                "provider": "xai",
+                "api_key": explicit_key,
+                "base_url": _resolve_explicit_xai_base_url(),
+            }
 
     try:
         from agent.credential_pool import load_pool
+        import hermes_cli.auth as auth_mod
+
         pool = load_pool("xai-oauth")
-        entry = pool.try_refresh_matching(api_key_hint) if force_refresh else pool.select()
+        entry = (
+            pool.try_refresh_matching(api_key_hint)
+            if force_refresh
+            else pool.select()
+        )
         if force_refresh and entry is None:
-            # A rejected refresh may quarantine the issuing entry; continue with
-            # the next healthy account rather than resurrecting the stale row.
+            # A rejected refresh may quarantine the issuing entry. Continue
+            # with the next healthy account instead of falling back to the raw
+            # singleton resolver and resurrecting the stale pool row.
             entry = pool.select()
-        access_token = getattr(entry, "runtime_api_key", None) or getattr(entry, "access_token", "")
+        access_token = str(
+            getattr(entry, "runtime_api_key", None)
+            or getattr(entry, "access_token", "")
+        ).strip()
         fallback_base_url = str(
             getattr(entry, "runtime_base_url", None)
             or getattr(entry, "base_url", "")
             or auth_mod.DEFAULT_XAI_OAUTH_BASE_URL
         ).strip().rstrip("/")
-        base_url = auth_mod._xai_validate_inference_base_url(_xai_base_url_override(), fallback=fallback_base_url)
-        if str(access_token).strip():
-            return {"provider": "xai-oauth", "api_key": str(access_token).strip(), "base_url": base_url}
+        override_base_url = str(
+            get_env_value("HERMES_XAI_BASE_URL")
+            or get_env_value("XAI_BASE_URL")
+            or ""
+        ).strip().rstrip("/")
+        base_url = auth_mod._xai_validate_inference_base_url(
+            override_base_url,
+            fallback=fallback_base_url,
+        )
+        if access_token:
+            return {
+                "provider": "xai-oauth",
+                "api_key": access_token,
+                "base_url": base_url,
+            }
     except Exception:
         pass
 
-    from hermes_cli.config import get_env_value
-    api_key = _resolve_explicit_xai_api_key()
-    base_url = str(get_env_value("XAI_BASE_URL") or DEFAULT_XAI_BASE_URL).strip().rstrip("/")
-    return {"provider": "xai", "api_key": api_key, "base_url": base_url}
+    if oauth_only:
+        raise XAISubscriptionError("xai_direct_tool_subscription_unavailable")
+
+    try:
+        from tools.tool_backend_helpers import resolve_provider_secret
+
+        api_key = resolve_provider_secret("XAI_API_KEY", "xai", env_getter=get_env_value)
+    except ImportError:  # pragma: no cover — helpers are in-repo
+        api_key = str(get_env_value("XAI_API_KEY") or "").strip()
+    base_url = str(get_env_value("XAI_BASE_URL") or "https://api.x.ai/v1").strip().rstrip("/")
+    return {
+        "provider": "xai",
+        "api_key": api_key,
+        "base_url": base_url,
+    }

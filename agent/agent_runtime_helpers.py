@@ -1536,6 +1536,35 @@ def create_openai_client(agent, client_kwargs: dict, *, reason: str, shared: boo
     # that specific path; this copy locks the contract so future transport/keepalive work can't reintroduce
     # the same class of bug.
     client_kwargs = dict(client_kwargs)
+    onecli_proxy_url = str(client_kwargs.pop("_onecli_proxy_url", "") or "").strip()
+    if not onecli_proxy_url:
+        try:
+            pool = getattr(agent, "_credential_pool", None)
+            entry = pool.current() if pool is not None else None
+            api_key = client_kwargs.get("api_key")
+            if entry is None or entry.runtime_api_key != api_key:
+                # A freshly loaded pool does not retain its selection cursor:
+                # runtime resolution and AIAgent construction can therefore
+                # hold equivalent but distinct pool objects. Resolve the
+                # proxy from the stable, unique runtime placeholder instead
+                # of requiring pool.current() to have been called on this
+                # particular object. This is also the safe path after a
+                # gateway session override reconstructs the client.
+                matches = [
+                    candidate
+                    for candidate in (pool.entries() if pool is not None else [])
+                    if candidate.runtime_api_key == api_key
+                ]
+                entry = matches[0] if len(matches) == 1 else None
+            if entry is not None:
+                onecli_proxy_url = str(
+                    getattr(entry, "onecli_proxy_url", None) or ""
+                ).strip()
+        except Exception:
+            onecli_proxy_url = ""
+    if str(client_kwargs.get("api_key", "")).startswith("onecli-managed-") and not onecli_proxy_url:
+        from agent.process_bootstrap import onecli_proxy_for_key
+        onecli_proxy_url = onecli_proxy_for_key(client_kwargs["api_key"], str(client_kwargs.get("base_url", "")))
     if client_kwargs.get("base_url"):
         client_kwargs["base_url"] = _to_openai_base_url(client_kwargs["base_url"])
     try:
@@ -1609,7 +1638,7 @@ def create_openai_client(agent, client_kwargs: dict, *, reason: str, shared: boo
             client_kwargs, timeout=timeout if isinstance(timeout, (int, float)) else None,
         )
     if "http_client" not in client_kwargs:
-        keepalive_http = agent._build_keepalive_http_client(client_kwargs.get("base_url", ""), verify=httpx_verify)
+        keepalive_http = agent._build_keepalive_http_client(client_kwargs.get("base_url", ""), verify=httpx_verify, proxy_url=onecli_proxy_url or None)
         if keepalive_http is not None:
             client_kwargs["http_client"] = keepalive_http
     # Retries belong to the outer conversation loop (honors Retry-After); SDK retries would
@@ -1631,6 +1660,8 @@ def create_openai_client(agent, client_kwargs: dict, *, reason: str, shared: boo
     )
     # ``process_bootstrap.OpenAI`` is a lazy SDK proxy; resolved at call time so tests can patch it.
     from agent import process_bootstrap
+    from agent.xai_subscription import protect_client_kwargs
+    protect_client_kwargs(client_kwargs)
     client = process_bootstrap.OpenAI(**client_kwargs)
     # Routing proxies name the deployment they served in a response header (#54864).
     from agent.served_model import install_served_model_capture

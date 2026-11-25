@@ -114,6 +114,21 @@ AUTH_TYPE_API_KEY = "api_key"
 
 SOURCE_MANUAL = "manual"
 SOURCE_MANUAL_DEVICE_CODE = f"{SOURCE_MANUAL}:device_code"
+SOURCE_ONECLI = f"{SOURCE_MANUAL}:onecli"
+SOURCE_ONECLI_LEGACY = "onecli"
+
+
+def _is_onecli_source(source: Any) -> bool:
+    """Recognize both the durable and initial OneCLI reference markers.
+
+    ``manual:onecli`` deliberately uses the long-standing manual namespace so
+    older Hermes readers sharing auth.json preserve the metadata-only row.
+    The initial ``onecli`` marker remains readable for migration compatibility.
+    """
+    return str(source or "").strip().lower() in {
+        SOURCE_ONECLI,
+        SOURCE_ONECLI_LEGACY,
+    }
 
 STRATEGY_FILL_FIRST = "fill_first"
 STRATEGY_ROUND_ROBIN = "round_robin"
@@ -176,7 +191,7 @@ _EXTRA_KEYS = frozenset({
     # Providers return 403 for both an edge throttle and a spending limit, so the
     # raw status cannot size a cooldown; persisted so a restart doesn't downgrade
     # a billing bench to a 60s transient cooldown.
-    "failure_reason",
+    "failure_reason", "credential_ref", "onecli_proxy_url",
 })
 
 # Nous singleton metadata mirrored between auth.json state and ``entry.extra``.
@@ -286,6 +301,9 @@ class PooledCredential:
 
     @property
     def runtime_api_key(self) -> str:
+        if _is_onecli_source(self.source):
+            ref = str(self.extra.get("credential_ref") or self.id or "managed").strip()
+            return f"onecli-managed-{ref}"
         if self.provider == "nous":
             # Nous stores the runtime inference credential in agent_key for
             # compatibility. It must be a NAS invoke JWT.
@@ -1917,6 +1935,11 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
             return False
 
     def _entry_needs_refresh(self, entry: PooledCredential) -> bool:
+        # OneCLI owns access-token refresh and atomic refresh-token rotation.
+        # Hermes keeps only a non-secret placeholder plus the selected proxy
+        # identity, so it must never attempt the provider's refresh flow.
+        if _is_onecli_source(entry.source):
+            return False
         if entry.auth_type != AUTH_TYPE_OAUTH:
             return False
         if self.provider == "anthropic" or plugin_refresh_hook(self.provider) is not None:
@@ -2821,6 +2844,8 @@ def _prune_stale_seeded_entries(
     prune_env_sources: bool = True,
 ) -> bool:
     def _is_prunable(entry: PooledCredential) -> bool:
+        if _is_onecli_source(entry.source):
+            return False
         # ``env:*`` entries are persisted references re-hydrated on every load.
         # A process that merely lacks the env var must NOT delete the on-disk
         # entry for every other process (#9331); prune only when explicitly

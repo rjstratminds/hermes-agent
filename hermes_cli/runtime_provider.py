@@ -641,6 +641,9 @@ def _resolve_runtime_from_pool_entry(*, provider: str, entry: PooledCredential, 
     model_cfg = model_cfg or _get_model_config()
     api_mode, base_url = _pool_entry_mode_and_url(provider, entry, model_cfg, _effective_model(model_cfg, target_model),
                                                   _pool_entry_base_url(entry).rstrip("/"))
+    if provider == "xai-oauth":
+        from agent.xai_subscription import validate_subscription_base_url
+        base_url = validate_subscription_base_url(DEFAULT_XAI_OAUTH_BASE_URL if getattr(entry, "source", "") == "manual:onecli" else base_url)
     declared, entry_key = _owned_url_credential(base_url, model_cfg, provider)
     base_url = _finalize_base_url(provider, api_mode, base_url)
     if declared:  # the URL's owner supplies the key; the built-in's pool rows are another account's
@@ -1231,6 +1234,89 @@ def resolve_runtime_provider(*, requested: Optional[str] = None, explicit_api_ke
     target_model overrides model_cfg["default"] when computing provider-specific api_mode (e.g.
     OpenCode Zen/Go where different models route through different API surfaces)."""
     requested_provider = resolve_requested_provider(requested)
+    _full_cfg = _FROZEN_RUNTIME_CONFIG.get() or load_config()
+    from hermes_cli.subscription_routing import (
+        required_subscription_provider,
+        subscription_route_error,
+    )
+
+    _model_cfg_for_policy = (
+        _full_cfg.get("model") if isinstance(_full_cfg, dict) else None
+    )
+    _configured_provider_for_policy = (
+        str(_model_cfg_for_policy.get("provider") or "").strip().lower()
+        if isinstance(_model_cfg_for_policy, dict)
+        else ""
+    )
+    _configured_fallback_model = ""
+    if target_model is None and requested_provider not in {
+        "auto",
+        _configured_provider_for_policy,
+    }:
+        try:
+            from hermes_cli.fallback_config import get_fallback_chain
+
+            for _fallback in get_fallback_chain(_full_cfg):
+                if not isinstance(_fallback, dict):
+                    continue
+                if str(_fallback.get("provider") or "").strip().lower() != requested_provider:
+                    continue
+                _configured_fallback_model = str(
+                    _fallback.get("model") or ""
+                ).strip()
+                if _configured_fallback_model:
+                    break
+        except Exception:
+            _configured_fallback_model = ""
+    _use_configured_model = (
+        target_model is None
+        and (
+            requested is None
+            or requested_provider == "auto"
+            or requested_provider == _configured_provider_for_policy
+        )
+    )
+    _effective_model = str(
+        target_model
+        or _configured_fallback_model
+        or (
+            _model_cfg_for_policy.get("default")
+            if _use_configured_model and isinstance(_model_cfg_for_policy, dict)
+            else ""
+        )
+        or ""
+    ).strip()
+    _required_provider = required_subscription_provider(_effective_model, _full_cfg)
+    if _required_provider and requested_provider == "auto":
+        requested_provider = _required_provider
+    if _required_provider and requested_provider not in {_required_provider, "auto"}:
+        raise AuthError(
+            subscription_route_error(
+                _effective_model, requested_provider, _required_provider
+            ),
+            provider=requested_provider,
+            code="subscription_oauth_route_required",
+        )
+    if _required_provider and explicit_api_key:
+        raise AuthError(
+            f"Model '{_effective_model}' is restricted to subscription OAuth; "
+            "an explicit API key cannot be used.",
+            provider=_required_provider,
+            code="subscription_oauth_credential_required",
+        )
+    if _required_provider and explicit_base_url:
+        raise AuthError(
+            f"Model '{_effective_model}' is restricted to subscription OAuth; "
+            "an explicit inference endpoint cannot be used.",
+            provider=_required_provider,
+            code="subscription_oauth_endpoint_required",
+        )
+    if requested_provider == "claude-agent-sdk":
+        from agent.claude_agent_sdk_client import subscription_auth_status
+        status = subscription_auth_status()
+        if not status.get("installed") or not status.get("authenticated"):
+            raise AuthError("Claude subscription login unavailable", provider=requested_provider, code="claude_subscription_auth_missing")
+        return _runtime(requested_provider, "chat_completions", "acp://claude-agent-sdk", "claude-agent-sdk-subscription", source="claude_agent_sdk", requested_provider=requested_provider)
     from hermes_cli.left_core_migration import recover_for_provider
     recover_for_provider(requested_provider)  # a provider whose plugin left core: install it before resolving
     _raise_if_provider_disabled(requested_provider)
@@ -1256,6 +1342,8 @@ def resolve_runtime_provider(*, requested: Optional[str] = None, explicit_api_ke
     from hermes_cli.runtime_provider_missing_key import raise_if_declared_key_missing
     raise_if_declared_key_missing(requested_provider, runtime, _get_model_config(), _FROZEN_RUNTIME_CONFIG.get(),
                                   explicit_api_key=explicit_api_key)
+    if _required_provider and runtime.get("provider") != _required_provider:
+        raise AuthError(subscription_route_error(_effective_model, runtime.get("provider", ""), _required_provider), provider=_required_provider, code="subscription_oauth_route_required")
     return runtime
 
 

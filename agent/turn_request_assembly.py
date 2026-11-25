@@ -174,6 +174,10 @@ def assemble_api_request(
         agent, api_messages, messages, _sel_incoming, logger=request_logger
     )
 
+    if getattr(agent, "_hermes_requester_execution_binding", None) is not None:
+        from hermes_requester.generation import select_native_context
+        api_messages = select_native_context(agent, api_messages, messages, _sel_incoming)
+
     # Context selection may replace the request with a fresh clone of canonical history.
     # Re-apply durable rejection suppression after that final replacement hook.
     from agent.anthropic_thinking_replay import apply_rejected_thinking_suppression

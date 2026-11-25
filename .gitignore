@@ -339,3 +339,6 @@ infografico/
 /pm/.lock.json.lock
 
 apps/desktop/.dist-build*
+
+# Source-only projection of the separately owned hermes-ops requester package.
+/hermes_requester/

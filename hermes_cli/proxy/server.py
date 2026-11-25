@@ -134,6 +134,17 @@ async def _open_upstream(request: web.Request, rel_path: str, body: bytes, cred:
         upstream_url = f"{upstream_url}?{request.query_string}"
     fwd_headers = _filter_headers(request.headers)
     fwd_headers["Authorization"] = f"{cred.token_type} {cred.bearer}"
+    from agent.xai_subscription import request_hooks, guard_request, proxy_kwargs
+    if request_hooks(cred.base_url):
+        import httpx
+        guarded = httpx.Request(request.method, upstream_url, headers=fwd_headers, content=body)
+        await asyncio.to_thread(guard_request, guarded, proxy_url=cred.onecli_proxy_url)
+        fwd_headers = dict(guarded.headers)
+    upstream_transport = {}
+    if cred.onecli_proxy_url:
+        import ssl
+        checked = proxy_kwargs(cred.onecli_proxy_url)
+        upstream_transport = {"proxy": checked["proxy"], "ssl": ssl.create_default_context(cafile=checked["verify"])}
     logger.debug("proxy: forwarding %s %s -> %s (body=%d bytes)", request.method, rel_path, upstream_url, len(body))
     try:
         session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None, sock_connect=15, sock_read=300))
@@ -141,7 +152,7 @@ async def _open_upstream(request: web.Request, rel_path: str, body: bytes, cred:
         return _json_error(500, f"proxy session init failed: {exc}"), None
     try:
         upstream_resp = await session.request(
-            request.method, upstream_url, data=body if body else None, headers=fwd_headers, allow_redirects=False
+            request.method, upstream_url, data=body if body else None, headers=fwd_headers, allow_redirects=False, **upstream_transport
         )
     except RuntimeError as exc:
         await session.close()

@@ -550,11 +550,13 @@ def _readonly_skill_mount_args() -> list[str]:
     container can authenticate/read but never modify host state. Missing or wrong-kind sources are
     skipped with a warning (Docker-in-Docker auto-creates a missing file source as a directory,
     which would exit 125)."""
+    from hermes_requester.environment import required_native_mounts
+    required = dict(zip([x[0] for x in _RO_MOUNT_SOURCES], required_native_mounts()))
     args: list[str] = []
     try:
         import tools.credential_files as cf
         for getter, expects_file, noun in _RO_MOUNT_SOURCES:
-            for entry in getattr(cf, getter)():
+            for entry in required[getter]:
                 src = Path(entry["host_path"])
                 if expects_file:
                     problem = ("source is a directory (likely Docker-in-Docker auto-creation)" if src.is_dir()

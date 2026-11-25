@@ -933,6 +933,57 @@ def is_runtime_provider_routable(provider_id: str) -> bool:
     return True
 
 
+def _requester_onecli_codex_references() -> list[dict[str, Any]]:
+    """Read a launch-validated, metadata-only OneCLI Codex projection.
+
+    The requester launcher owns access to the root auth store and exports only
+    these non-secret fields.  Revalidate here so a directly injected
+    environment value cannot become a bearer-token or arbitrary-proxy route.
+    This is a read-only input to pool selection; persistence remains scoped to
+    the worker's private HERMES_HOME.
+    """
+    raw = os.getenv("HERMES_REQUESTER_ONECLI_CODEX_REFERENCES", "").strip()
+    if not raw:
+        return []
+    try:
+        entries = json.loads(raw)
+    except (json.JSONDecodeError, UnicodeError):
+        return []
+    required = {
+        "access_token", "auth_type", "base_url", "credential_ref",
+        "failure_reason", "id", "label", "onecli_proxy_url", "priority",
+        "request_count", "source",
+    }
+    if type(entries) is not list or not entries:
+        return []
+    result = []
+    for entry in entries:
+        if type(entry) is not dict or set(entry) != required:
+            return []
+        reference = entry.get("credential_ref")
+        proxy = str(entry.get("onecli_proxy_url") or "")
+        expected_proxy = f"http://{reference}@127.0.0.1:10256"
+        if (
+            entry.get("source") != "manual:onecli"
+            or entry.get("auth_type") != "api_key"
+            or entry.get("access_token") != ""
+            or entry.get("base_url") != "https://chatgpt.com/backend-api/codex"
+            or not isinstance(reference, str)
+            or not reference.startswith("codex-")
+            or any(character not in "abcdefghijklmnopqrstuvwxyz0123456789-"
+                   for character in reference)
+            or entry.get("id") != reference
+            or entry.get("label") != reference
+            or entry.get("failure_reason") != "auth"
+            or type(entry.get("priority")) is not int
+            or type(entry.get("request_count")) is not int
+            or proxy != expected_proxy
+        ):
+            return []
+        result.append(dict(entry))
+    return result
+
+
 def read_credential_pool(provider_id: Optional[str] = None) -> dict[str, Any]:
     """Return the persisted credential pool, or one provider slice.
 
@@ -943,6 +994,8 @@ def read_credential_pool(provider_id: Optional[str] = None) -> dict[str, Any]:
     global_pool = _load_global_auth_store().get("credential_pool")
     global_pool = global_pool if isinstance(global_pool, dict) else {}
 
+    requester_refs = _requester_onecli_codex_references()
+    global_pool["openai-codex"] = requester_refs or global_pool.get("openai-codex", [])
     if provider_id is None:
         merged = dict(pool)
         for gp_key, gp_entries in global_pool.items():

@@ -170,12 +170,12 @@ def _resolve_aux_verify(base_url: Optional[str]) -> Any:
 _WARNED_KEEPALIVE_IMPORT_SKEW = False
 
 
-def _openai_http_client_kwargs(base_url: Optional[str], *, async_mode: bool = False) -> dict[str, Any]:
+def _openai_http_client_kwargs(base_url: Optional[str], *, async_mode: bool = False, proxy_url: Optional[str] = None) -> dict[str, Any]:
     """Inject keepalive httpx client with env-only proxy (not macOS system proxy)."""
     try:
         from agent.process_bootstrap import build_keepalive_http_client
         client = build_keepalive_http_client(
-            str(base_url or ""), async_mode=async_mode, verify=_resolve_aux_verify(base_url))
+            str(base_url or ""), async_mode=async_mode, verify=_resolve_aux_verify(base_url), proxy_url=proxy_url)
     except (ImportError, AttributeError):
         # Version-skewed install (Desktop runtime lagging a git tree) lacks this helper:
         # degrade to the SDK default httpx client rather than kill the job; warn once.
@@ -195,7 +195,9 @@ def _create_openai_client(*, api_key: str, base_url: str, **kwargs: Any) -> Any:
     if _aux_probe_active():
         # Availability probe: resolved credentials/base_url are the answer.
         return _AuxProbeClientStub(api_key=api_key, base_url=base_url)
-    kwargs = {**_openai_http_client_kwargs(base_url), **kwargs}
+    from agent.process_bootstrap import onecli_proxy_for_key
+    proxy_url = kwargs.pop("onecli_proxy_url", None) or onecli_proxy_for_key(api_key, base_url)
+    kwargs = {**_openai_http_client_kwargs(base_url, proxy_url=proxy_url), **kwargs}
     _apply_required_codex_headers(kwargs, access_token=api_key, base_url=base_url)
     # Hermes owns aux retry/fallback policy; the SDK default (max_retries=2) would triple
     # wall time on a hung endpoint before Hermes sees one failure.
@@ -206,6 +208,8 @@ def _create_openai_client(*, api_key: str, base_url: str, **kwargs: Any) -> Any:
     # SDK-internal retries by default and let Hermes control the budget; explicit callers can still override
     # via kwargs.
     kwargs.setdefault("max_retries", 0)
+    from agent.xai_subscription import protect_client_kwargs
+    protect_client_kwargs({"base_url": base_url, **kwargs})
     return OpenAI(api_key=api_key, base_url=base_url, **kwargs)
 
 
@@ -4513,6 +4517,9 @@ def _classification_provider(client: Any, fallback: str, main_runtime: Optional[
 def _to_async_client(sync_client, model: str, is_vision: bool = False):
     """Sync client → async counterpart, preserving Codex routing (``is_vision`` keeps the endpoint's vision headers)."""
     from openai import AsyncOpenAI
+    from agent.claude_agent_sdk_client import ClaudeAgentSDKClient, AsyncClaudeAgentSDKClient
+    if isinstance(sync_client, ClaudeAgentSDKClient):
+        return AsyncClaudeAgentSDKClient(sync_client), model
     if isinstance(sync_client, _AuxProbeClientStub):
         return sync_client, model
     if isinstance(sync_client, CodexAuxiliaryClient):
@@ -4551,10 +4558,14 @@ def _to_async_client(sync_client, model: str, is_vision: bool = False):
     if headers:
         async_kwargs["default_headers"] = headers
     _apply_required_codex_headers(async_kwargs, access_token=sync_client.api_key, base_url=sync_base_url)
-    async_kwargs = {**_openai_http_client_kwargs(sync_base_url, async_mode=True), **async_kwargs}
+    from agent.process_bootstrap import onecli_proxy_for_key
+    proxy_url = onecli_proxy_for_key(async_kwargs["api_key"], sync_base_url)
+    async_kwargs = {**_openai_http_client_kwargs(sync_base_url, async_mode=True, proxy_url=proxy_url), **async_kwargs}
     # Hermes owns the auxiliary retry/timeout budget; disable SDK-internal retries.
     # See #54465.
     async_kwargs.setdefault("max_retries", 0)
+    from agent.xai_subscription import protect_client_kwargs
+    protect_client_kwargs(async_kwargs)
     return AsyncOpenAI(**async_kwargs), model
 
 
@@ -5229,6 +5240,22 @@ def resolve_provider_client(
     "anthropic_messages" instead of auto-detect. ``pool_choice`` (a ``PoolChoice``): a registry API-key
     provider takes its key from its credential pool the way a direct pick does, and the pick is left
     on it. Returns (client, resolved_model) or (None, None)."""
+    from hermes_cli.subscription_routing import required_subscription_provider, subscription_route_error
+    required = required_subscription_provider(model or _read_main_model_for_aux() or "")
+    if required:
+        if provider in {"", "auto", required}:
+            provider = required
+        else:
+            raise RuntimeError(subscription_route_error(model or "", provider, required))
+        if explicit_api_key or explicit_base_url:
+            raise RuntimeError("Subscription-only auxiliary route forbids explicit credentials or endpoint")
+    if provider == "claude-agent-sdk":
+        from agent.claude_agent_sdk_client import ClaudeAgentSDKClient, AsyncClaudeAgentSDKClient, subscription_auth_status
+        status = subscription_auth_status()
+        if not status.get("installed") or not status.get("authenticated"):
+            raise RuntimeError("Claude subscription login unavailable")
+        client = ClaudeAgentSDKClient(api_key="claude-agent-sdk-subscription", base_url="acp://claude-agent-sdk")
+        return (AsyncClaudeAgentSDKClient(client) if async_mode else client), model
     _validate_proxy_env_urls()
     # Keep the pre-alias name so a custom_providers entry named like a built-in alias
     # (e.g. "kimi" → "kimi-coding") is still reachable via the named-custom branch.

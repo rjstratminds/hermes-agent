@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import FrozenSet, Optional
 
 
@@ -15,6 +15,7 @@ class UpstreamCredential:
     base_url: str  # e.g. ``https://inference-api.nousresearch.com/v1``
     token_type: str = "Bearer"
     expires_at: Optional[str] = None  # ISO-8601, informational
+    onecli_proxy_url: Optional[str] = field(default=None, repr=False)
 
 
 class UpstreamAdapter(ABC):

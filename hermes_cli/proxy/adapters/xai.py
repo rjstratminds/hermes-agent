@@ -100,8 +100,10 @@ class XAIGrokAdapter(UpstreamAdapter):
         base_url = str(
             getattr(entry, "runtime_base_url", None) or entry.base_url or DEFAULT_XAI_OAUTH_BASE_URL
         ).strip().rstrip("/")
+        from agent.xai_subscription import validate_subscription_base_url
+        base_url = validate_subscription_base_url(DEFAULT_XAI_OAUTH_BASE_URL if getattr(entry, "source", "") == "manual:onecli" else base_url)
         return UpstreamCredential(
-            bearer=bearer, base_url=base_url or DEFAULT_XAI_OAUTH_BASE_URL, expires_at=entry.expires_at
+            bearer=bearer, base_url=base_url, expires_at=entry.expires_at, onecli_proxy_url=getattr(entry, "onecli_proxy_url", None)
         )
 
 

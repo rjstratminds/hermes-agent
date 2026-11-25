@@ -55,30 +55,33 @@ def _get_x_search_int(key: str, default: int, floor: int) -> int:
         return default
 
 
-def _resolve_xai_bearer() -> tuple[str, str, str]:
-    """Return ``(api_key, base_url, source)``; ``source`` is ``"xai-oauth"`` or ``"xai"``. Raises RuntimeError
-    when no credential is usable (expiry between registration and call -> clean tool error, not a 401).
-
-    x_search is API-index access: when a subscription OAuth credential is configured alongside a paid
-    ``XAI_API_KEY``, the OAuth path authorizes but answers ``/v1/responses`` in a degraded Grok explanatory
-    mode with no citations, while the API key returns real posts (#88040). Pass ``prefer_api_key=True`` so
-    the shared resolver checks the explicit API key first — same root cause as the TTS fix for #87045
-    (#87081) — keeping OAuth as the fallback when no API key is configured.
-    """
-    creds = resolve_xai_http_credentials(prefer_api_key=True)
+def _resolve_xai_bearer() -> tuple[str, str, str, Optional[str]]:
+    """Resolve the subscription Responses credential; never choose an API key."""
+    creds = resolve_xai_http_credentials(subscription_responses=True)
     api_key = str(creds.get("api_key") or "").strip()
     if not api_key:
         raise RuntimeError(
             "No xAI credentials available. Run `hermes auth add xai-oauth` "
-            "to sign in with your SuperGrok subscription, or set XAI_API_KEY."
+            "to sign in with your SuperGrok subscription."
         )
     base_url = str(creds.get("base_url") or DEFAULT_XAI_BASE_URL).strip().rstrip("/")
-    return api_key, base_url, str(creds.get("provider") or "xai")
+    source = str(creds.get("provider") or "xai")
+    return api_key, base_url, source, creds.get("onecli_proxy_url")
 
 
 def check_x_search_requirements() -> bool:
-    """True when xAI credentials resolve to a non-empty bearer (OAuth auto-refreshed)."""
-    return bool(str(resolve_xai_http_credentials().get("api_key") or "").strip())
+    """Return True when xAI credentials are available AND valid.
+
+    ``resolve_xai_http_credentials`` calls
+    :func:`hermes_cli.auth.resolve_xai_oauth_runtime_credentials` which
+    auto-refreshes the OAuth access token if it's expiring; a successful
+    return therefore implies a usable bearer.
+    """
+    try:
+        creds = resolve_xai_http_credentials(subscription_responses=True)
+        return bool(str(creds.get("api_key") or "").strip())
+    except Exception:
+        return False
 
 
 def _normalize_handles(handles: Optional[list[str]], field_name: str) -> list[str]:
@@ -223,7 +226,7 @@ def x_search_tool(
     if not query or not query.strip():
         return tool_error("query is required for x_search")
     try:
-        api_key, base_url, source = _resolve_xai_bearer()
+        api_key, base_url, source, proxy_url = _resolve_xai_bearer()
     except RuntimeError as exc:
         return tool_error(str(exc))
     try:
@@ -248,7 +251,14 @@ def x_search_tool(
             "Authorization": f"Bearer {api_key}", "Content-Type": "application/json",
             "User-Agent": hermes_xai_user_agent(),
         }
-        data = _post_with_retries(f"{base_url}/responses", headers, payload).json()
+        from agent.xai_subscription import verify_subscription, proxy_kwargs
+        import httpx
+        headers.update(verify_subscription(api_key, proxy_url=proxy_url))
+        headers["x-grok-model-override"] = payload["model"]
+        with httpx.Client(follow_redirects=False, trust_env=False, **proxy_kwargs(proxy_url)) as transport:
+            response = transport.post(f"{base_url}/responses", headers=headers, json=payload, timeout=_get_x_search_int("timeout_seconds", DEFAULT_X_SEARCH_TIMEOUT_SECONDS, 30))
+            response.raise_for_status()
+            data = response.json()
         citations = list(data.get("citations") or [])
         inline_citations = _extract_inline_citations(data)
         # xAI returns 200 with a synthesized answer even when no posts match the narrowing

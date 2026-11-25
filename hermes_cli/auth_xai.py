@@ -233,37 +233,8 @@ def _xai_validate_oauth_endpoint(url: str, *, field: str) -> str:
 
 
 def _xai_validate_inference_base_url(value: str, *, fallback: str) -> str:
-    """Pin the OAuth inference base_url to ``*.x.ai``; warn and use *fallback* on rejection.
-
-    Warn-not-raise: a bad env var must not deadlock auth, but the bearer must never leak elsewhere.
-    """
-    candidate = (value or "").strip().rstrip("/")
-    if not candidate:
-        return fallback
-    try:
-        problem, host = _xai_url_problem(candidate)
-    except Exception:
-        logger.warning("Ignoring malformed xAI base_url override %r; using %s instead.", candidate, fallback)
-        return fallback
-    if problem is None:
-        return candidate
-    if problem == "scheme":
-        logger.warning(
-            "Refusing non-HTTPS xAI base_url override %r (xai-oauth bearer would "
-            "be sent in cleartext); falling back to %s.",
-            candidate, fallback,
-        )
-    elif problem == "host":
-        logger.warning("Ignoring xAI base_url override %r with no hostname; using %s instead.", candidate, fallback)
-    else:
-        logger.warning(
-            "Refusing xAI base_url override %r — host %r is not on the xAI origin "
-            "(expected x.ai or a *.x.ai subdomain). The xai-oauth bearer is only "
-            "valid against xAI's inference API; sending it elsewhere would leak "
-            "the credential. Falling back to %s.",
-            candidate, host, fallback,
-        )
-    return fallback
+    from agent.xai_subscription import validate_subscription_base_url
+    return validate_subscription_base_url(value or fallback)
 
 
 def _xai_oauth_discovery(timeout_seconds: float = 15.0) -> dict[str, str]:

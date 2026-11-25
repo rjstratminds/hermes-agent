@@ -1626,6 +1626,12 @@ def _openrouter_mirror_base_url() -> str:
 def _resolve_switch_credentials(st: _Switch) -> Optional[ModelSwitchResult]:
     """COMMON PATH part 1: credentials, direct-alias endpoint override, and the api_mode for the
     final (provider, base_url) before validation."""
+    from hermes_cli.subscription_routing import required_subscription_provider, subscription_route_error
+    required = required_subscription_provider(st.new_model)
+    if required:
+        if st.explicit_provider and st.target_provider != required:
+            return st.fail(subscription_route_error(st.new_model, st.target_provider, required))
+        st.target_provider = required
     st.provider_label = _switch_provider_label(st)
     st.api_key, st.base_url = st.current_api_key, st.current_base_url
     if st.provider_changed or st.explicit_provider:

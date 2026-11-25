@@ -13,6 +13,7 @@ import functools
 import socket
 import sys
 import threading
+from pathlib import Path
 from typing import Any, Optional
 
 from hermes_bootstrap import _happy_eyeballs_create_connection
@@ -267,7 +268,42 @@ def close_shared_transports() -> int:
     return len(transports)
 
 
-def build_keepalive_http_client(base_url: str = "", *, async_mode: bool = False, verify: Any = True) -> Optional[Any]:
+def onecli_proxy_for_key(api_key: str, base_url: str) -> Optional[str]:
+    """Resolve only the current profile's unique metadata-only broker reference."""
+    if not isinstance(api_key, str) or not api_key.startswith("onecli-managed-"):
+        return None
+    from agent.credential_pool import load_pool
+    provider = "xai-oauth" if "grok.com" in base_url else "openai-codex"
+    matches = [e for e in load_pool(provider).entries() if e.runtime_api_key == api_key]
+    if len(matches) != 1 or not getattr(matches[0], "onecli_proxy_url", None):
+        raise RuntimeError("OneCLI credential requires a unique profile-scoped proxy reference")
+    return matches[0].onecli_proxy_url
+
+
+def _onecli_ca_bundle(proxy_url: str) -> str:
+    """Return the explicit trust anchor for a loopback OneCLI proxy.
+
+    OneCLI terminates the local CONNECT tunnel to inject the selected secret,
+    so ordinary system roots cannot validate its leaf certificate. Requiring
+    a configured local CA keeps verification enabled and prevents a failed
+    proxy setup from degrading into a direct request with the placeholder.
+    """
+    if base_url_hostname(proxy_url) not in {"127.0.0.1", "::1", "localhost"}:
+        raise ValueError("OneCLI credential proxies must be loopback-only")
+    from hermes_cli.config import load_config_readonly
+
+    config = load_config_readonly()
+    onecli = config.get("onecli") if isinstance(config, dict) else None
+    configured = str(onecli.get("ca_bundle") or "").strip() if isinstance(onecli, dict) else ""
+    if not configured:
+        raise RuntimeError("OneCLI proxy requires onecli.ca_bundle in config.yaml")
+    path = Path(configured).expanduser()
+    if not path.is_file():
+        raise RuntimeError("configured OneCLI CA bundle does not exist")
+    return str(path)
+
+
+def build_keepalive_http_client(base_url: str = "", *, async_mode: bool = False, verify: Any = True, proxy_url: Optional[str] = None) -> Optional[Any]:
     """httpx client for OpenAI SDK calls with env-only proxy policy (None on failure).
 
     Explicit no-proxy mounts disable httpx's ``trust_env`` path so macOS system
@@ -285,16 +321,22 @@ def build_keepalive_http_client(base_url: str = "", *, async_mode: bool = False,
     See #12952, #54049.
     See #10933.
     """
+    from agent.xai_subscription import request_hooks
+    xai_hooks = request_hooks(base_url, async_mode=async_mode, proxy_url=proxy_url)
+    if proxy_url:
+        verify = _onecli_ca_bundle(proxy_url)
     try:
         import httpx
-        proxy = _get_proxy_for_base_url(base_url)
+        proxy = normalize_proxy_url(proxy_url) if proxy_url else _get_proxy_for_base_url(base_url)
         limits = httpx.Limits(max_keepalive_connections=20, max_connections=100, keepalive_expiry=20.0)
         timeout = httpx.Timeout(connect=15.0, read=None, write=15.0, pool=10.0)  # read=None for SSE streaming
         transport_cls = httpx.AsyncHTTPTransport if async_mode else httpx.HTTPTransport
         client_cls = httpx.AsyncClient if async_mode else httpx.Client
         mounts = None
         from agent.codex_headers import codex_request_compression_hooks, codex_zstd_replay_client_cls
-        hooks = codex_request_compression_hooks(base_url, async_mode=async_mode)
+        hooks = codex_request_compression_hooks(base_url, async_mode=async_mode) or {}
+        if xai_hooks:
+            hooks = {k: [*hooks.get(k, []), *xai_hooks.get(k, [])] for k in hooks.keys() | xai_hooks.keys()}
         if hooks:
             client_cls = functools.partial(codex_zstd_replay_client_cls(async_mode), event_hooks=hooks)
         if proxy is None:
@@ -324,9 +366,17 @@ def build_keepalive_http_client(base_url: str = "", *, async_mode: bool = False,
                 }
                 # Default transport = the https view; otherwise httpx builds a third, never-used
                 # direct transport (pool + SSL context) per client.
-                return client_cls(limits=limits, timeout=timeout, transport=mounts["https://"], mounts=mounts)
-        return client_cls(limits=limits, timeout=timeout, proxy=proxy, mounts=mounts or None, verify=verify)
+                result = client_cls(limits=limits, timeout=timeout, transport=mounts["https://"], mounts=mounts, follow_redirects=False)
+                if xai_hooks:
+                    result._hermes_xai_proxy_url = proxy_url
+                return result
+        result = client_cls(limits=limits, timeout=timeout, proxy=proxy, mounts=mounts or None, verify=verify, follow_redirects=False)
+        if xai_hooks:
+            result._hermes_xai_proxy_url = proxy_url
+        return result
     except Exception:
+        if proxy_url or xai_hooks:
+            raise
         return None
 
 

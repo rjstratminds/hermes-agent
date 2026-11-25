@@ -1,0 +1,11 @@
+name: vendor-requester-worker
+label: Fixed-principal requester worker
+kind: standalone
+version: 1.0.0
+description: >-
+  Protected native worker bootstrap. Installation must bind one immutable
+  principal, isolated HERMES_HOME, fixed memory stdio transport, existing
+  credential/resource brokers, reviewed native execution policy, complete MCP
+  bindings, and trusted generation service before registration.
+provides_tools:
+  - hermes-memory

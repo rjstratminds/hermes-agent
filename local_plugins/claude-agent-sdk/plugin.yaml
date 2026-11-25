@@ -1,0 +1,4 @@
+name: claude-agent-sdk-provider
+kind: model-provider
+version: 1.0.0
+description: Claude subscription inference through Anthropic's official Agent SDK

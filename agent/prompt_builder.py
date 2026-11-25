@@ -242,23 +242,9 @@ SESSION_SEARCH_GUIDANCE = (
     "context exists, use session_search to recall it before asking them to repeat themselves."
 )
 
-# The opening sentence is worded deliberately: Anthropic's server-side filter rejected the previous phrasing
-# ("After completing a complex task (5+ tool calls)... save the approach as a skill...") on subscription OAuth
-# credentials, surfacing as a billing-shaped HTTP 400. If you rewrite it, re-verify with a subscription OAuth
-# token — sk-ant-api keys do not hit the filter.
-# Anthropic's server-side content filter rejects the previous phrasing ("After completing a complex task (5+
-# tool calls), fixing a tricky error, or discovering a non-trivial workflow, save the approach as a skill
-# with skill_manage so you can reuse it next time.") on subscription OAuth credentials, and surfaces that
-# rejection as a billing-shaped HTTP 400 ("You're out of extra usage"), which sends users to buy quota they
-# do not need. Bisected against the live API: that sentence alone reproduces the 400 and removing it alone
-# clears it; size and the system[0] identity gate were both ruled out. The reword is empirically validated,
-# not understood — if you rewrite this sentence, re-verify against a subscription OAuth token, not an
-# sk-ant-api… key, which does not hit the filter. Dieted (#95681, maintainer-directed): the record-it /
-# patch-it coaching that used to open this block duplicated the ## Skills section (which teaches both "offer
-# to save as a skill" and "fix it with skill_manage(action='patch')") and skill_manage's own schema. The
-# [SKILL_PRUNED] reload rule that followed moved to the compaction summary, the only place markers exist
-# (agent/context_compressor_tail.py::with_skill_safety_rule): fresh sessions no longer pay for it.
-SKILLS_GUIDANCE = "When you work out a non-trivial workflow, record it with skill_manage for future reuse."
+# Skill policy is rendered with the catalog below; do not duplicate automatic
+# skill-authoring guidance here. Pruned-skill safety remains in compaction.
+SKILLS_GUIDANCE = ""
 
 KANBAN_GUIDANCE = (
     "# Kanban task execution protocol\n"
@@ -1322,8 +1308,6 @@ def _render_skills_index(
         hidden_note += (f"\n(A copy of {', '.join(unloadable)} is not listed: it shares both its name and its path "
                         "with a different skill in the same skills directory tier (e.g. another external_dirs entry), "
                         "so skill_view cannot load it — rename one.)")
-    # Don't name web_search when the session has no web tools (dangling reference).
-    _basic_tools = "terminal" if available_tools is not None and "web_search" not in available_tools else "web_search or terminal"
     index_lines = []
     for category in sorted(skills_by_category):
         entries = skills_by_category[category]
@@ -1348,23 +1332,14 @@ def _render_skills_index(
         )
     return (
         "## Skills\n"
-        "Before replying, scan the skills below. If a skill matches or is even partially relevant to your "
-        "task, you MUST load it with skill_view(name) and follow its instructions. Err on the side of "
-        "loading — it is always better to have context you don't need than to miss critical steps, pitfalls, "
-        "or established workflows. Skills contain specialized knowledge — API endpoints, tool-specific "
-        "commands, and proven workflows that outperform general-purpose approaches. Load the skill "
-        f"even if you think you could handle the task with basic tools like {_basic_tools}. "
-        "Skills also encode the user's preferred approach, conventions, and quality standards for tasks like "
-        "code review, planning, and testing — load them even for tasks you already know how to do, because "
-        "the skill defines how it should be done here.\n"
-        "If a skill has issues, fix it with skill_manage(action='patch').\n"
-        "After difficult/iterative tasks, offer to save as a skill. If a skill you loaded was missing steps, "
-        "had wrong commands, or needed pitfalls you discovered, update it before finishing.\n"
-        "\n"
+        "Load a named skill or one whose domain procedure materially helps the task "
+        "with skill_view(name). Follow the user's instructions and current policy. "
+        "Use independent tools or bounded workers in parallel when that saves time. "
+        "Mention incidental skill defects at closeout. Edit or create skills only "
+        "when the task includes skill maintenance.\n\n"
         "<available_skills>\n"
         + "\n".join(index_lines) + "\n"
-        "</available_skills>\n\n"
-        "Only proceed without loading a skill if genuinely none are relevant to the task."
+        "</available_skills>\n"
         + hidden_note
     )
 

@@ -131,3 +131,35 @@ def test_x_search_retains_selected_proxy_and_subscription_headers(monkeypatch):
     assert calls[0][0]=="https://cli-chat-proxy.grok.com/v1/responses"
     assert calls[0][1]["headers"]["x-userid"]=="fixture-user"
     assert calls[0][1]["headers"]["x-grok-model-override"]=="grok-fixture"
+
+
+@pytest.mark.asyncio
+async def test_claude_cancellation_joins_owned_provider_thread(monkeypatch):
+    import asyncio
+    import threading
+    from agent.claude_agent_sdk_client import ClaudeAgentSDKClient, AsyncClaudeAgentSDKClient
+    started=threading.Event();release=threading.Event();finished=threading.Event()
+    client=ClaudeAgentSDKClient()
+    def provider(**kwargs):
+        started.set()
+        release.wait()
+        finished.set()
+        return "discarded after cancellation"
+    monkeypatch.setattr(client,"_create_chat_completion",provider)
+    pending=asyncio.create_task(AsyncClaudeAgentSDKClient(client).chat.completions.create(model="claude-fixture"))
+    try:
+        await asyncio.to_thread(started.wait)
+        for _ in range(2):
+            pending.cancel()
+            barrier=asyncio.Event()
+            asyncio.get_running_loop().call_soon(barrier.set)
+            await barrier.wait()
+            assert not pending.done()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):await pending
+        assert finished.is_set()
+    finally:
+        release.set()
+        if not pending.done():
+            try:await pending
+            except asyncio.CancelledError:pass

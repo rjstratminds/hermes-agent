@@ -387,7 +387,22 @@ class AsyncClaudeAgentSDKClient:
         self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
 
     async def _create(self, **kwargs):
-        return await asyncio.to_thread(self._sync._create_chat_completion, **kwargs)
+        task = asyncio.create_task(asyncio.to_thread(self._sync._create_chat_completion, **kwargs))
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            # A provider thread remains owned until its SDK timeout/cleanup completes.
+            # Never report cancellation complete while the subscription request runs.
+            while not task.done():
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    continue
+                except Exception:
+                    break
+            if not task.cancelled():
+                task.exception()  # consume a failure; the caller's cancellation wins
+            raise
 
     async def close(self):
         self._sync.close()

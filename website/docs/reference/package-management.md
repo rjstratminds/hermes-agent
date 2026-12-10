@@ -192,7 +192,9 @@ config untouched, until Hermes reaches a version it accepts. The two checks comp
 clause it cannot parse passes), while a `hermes-agent` requirement is compared as any Python
 requirement would be (`>=0.27.0.post1` excludes 0.27.0). Either one can keep a plugin out.
 The generated workspace and extended lock remain
-outside shipped source. The workspace is solved only for the platform and
+outside shipped source. Generated metadata is replaced atomically, so a read-only
+shipped source remains sealed when PM enables an extra; its copied file mode
+does not prevent rewriting the owned workspace. The workspace is solved only for the platform and
 architecture of the interpreter it installs into, so a plugin dependency with no
 wheels for another platform (onnxruntime or torch on Android) does not block it;
 the shipped lock keeps its full platform coverage. Repair copies the recorded workspace and lock, including

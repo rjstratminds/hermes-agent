@@ -136,6 +136,20 @@ def test_repair_replays_saved_in_tree_build_backend(tmp_path):
     assert not (plugin / "build/backend.py").exists()
 
 
+def test_generated_metadata_replaces_readonly_copy_without_unsealing_source(tmp_path):
+    core = tmp_path / "readonly-core"
+    core.mkdir()
+    metadata = core / "pyproject.toml"
+    original = b'[project]\nname="core"\nversion="1"\n[tool.uv]\npackage=false\nexclude-newer="3 days"\n'
+    metadata.write_bytes(original)
+    metadata.chmod(0o444)
+    generated = tmp_path / "workspace"
+    workspace._generate_pyproject([], generated, source=core, python=Path(sys.executable))
+    assert 'exclude-newer' not in (generated / "pyproject.toml").read_text()
+    assert metadata.read_bytes() == original
+    assert metadata.stat().st_mode & 0o777 == 0o444
+
+
 def test_source_refresh_does_not_need_metadata_change_and_refuses_live_root(tmp_path, monkeypatch):
     core = tmp_path / "core"
     core.mkdir()

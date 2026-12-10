@@ -187,7 +187,8 @@ def _generate_pyproject(plugin_dirs: list[Path] | Mapping[Path, Path], root: Pat
     target = root / "pyproject.toml"
     text = _without_release_age(text)
     _copy_core_inputs(source, root)
-    target.write_text(text, encoding="utf-8")
+    from pm.filesystem import durable_write_bytes
+    durable_write_bytes(target, text.encode("utf-8"))
 
 
 def _without_release_age(text: str) -> str:
